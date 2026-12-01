@@ -14,6 +14,7 @@ from harness import DevContainerTestCase, REPO_ROOT, SCRIPT_REL, project_env_tex
 ENGINE = os.path.join(REPO_ROOT, SCRIPT_REL)
 TEMPLATES = os.path.join(REPO_ROOT, "templates")
 DOCS = ["README.md", "AGENTS.md"]
+EXPECTED_VERSIONS = {"README.md": 1, "AGENTS.md": 2}
 STAMP = re.compile(
     "^<!-- dev-container-engine template: (README[.]md|AGENTS[.]md) version: ([0-9]+) sha256: ([0-9a-f]{64}) -->$"
 )
@@ -78,11 +79,16 @@ class AdoptDocsTestCase(DevContainerTestCase):
         return "\n".join(read(self.doc(name)).split("\n")[1:])
 
     def newer_templates(self, marker="NEWER TEMPLATE BODY"):
-        target = os.path.join(self.harness.tmp, "templates-v2")
+        target = os.path.join(self.harness.tmp, "templates-next")
         shutil.copytree(TEMPLATES, target)
         for name in DOCS:
             path = os.path.join(target, name)
-            text = read(path).replace("version: 1", "version: 2", 1)
+            text = re.sub(
+                r"version: ([0-9]+)",
+                lambda m: f"version: {int(m.group(1)) + 1}",
+                read(path),
+                count=1,
+            )
             write(path, text.rstrip("\n") + "\n" + marker + "\n")
         return target
 
@@ -94,7 +100,7 @@ class AdoptWritesTheDocsForAgents(AdoptDocsTestCase):
         for name in DOCS:
             self.assertTrue(os.path.isfile(self.doc(name)), name)
             version, digest = self.stamp_of(name)
-            self.assertEqual(version, 1)
+            self.assertEqual(version, EXPECTED_VERSIONS[name])
 
     def test_readme_explains_the_credential_file_what_is_checked_and_the_signing_key(self):
         self.adopt()
@@ -118,6 +124,9 @@ class AdoptWritesTheDocsForAgents(AdoptDocsTestCase):
         self.assertRegex(text, "(?i)release")
         self.assertRegex(text, "(?i)never")
         self.assertRegex(text, "(?i)credential|token")
+        self.assertNotIn("CLAUDE.md", text)
+        self.assertRegex(text, "(?i)retains branch")
+        self.assertRegex(text, "(?i)retains lease")
 
     def test_the_docs_never_contain_a_secret_value(self):
         result = self.adopt()
@@ -246,6 +255,7 @@ class DoctorSaysWhenTheTemplateMovedOn(AdoptDocsTestCase):
 
         text = output_of(result)
         self.assertIn("README.md was seeded from template v1, current is v2", text)
+        self.assertIn("AGENTS.md was seeded from template v2, current is v3", text)
         self.assertIn("diff -u", text)
         for name in DOCS:
             self.assertEqual(read(self.doc(name)), before[name])

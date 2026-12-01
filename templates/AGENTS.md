@@ -1,9 +1,9 @@
-<!-- dev-container-engine template: AGENTS.md version: 1 -->
+<!-- dev-container-engine template: AGENTS.md version: 2 -->
 # Rules for an agent working in a @PROJECT@ slot
 
 You are inside a slot: a container with its own clone of the repository, its
 own ports and its own volumes. These rules come from dev-container-engine. The
-project's own `AGENTS.md` and `CLAUDE.md` still apply, and win where they differ.
+project's own `AGENTS.md` still applies, and wins where they differ.
 
 ## What a slot is
 
@@ -35,9 +35,13 @@ project's own `AGENTS.md` and `CLAUDE.md` still apply, and win where they differ
 
 ## When you finish
 
-- Push your branch and open or update the pull request before you stop.
-- Release the slot you were given as the last step: `bin/dev-container release
-  <slot> --for <your holder>`. A refusal lists what is left; fix it and run the
-  release again. Never force a release to get past a refusal.
+- By default, push your branch and open or update the pull request before you
+  stop, unless the calling workflow or dispatcher explicitly retains branch
+  ownership.
+- By default, release the slot you were given as the last step:
+  `bin/dev-container release <slot> --for <your holder>`, unless the calling
+  workflow or dispatcher explicitly retains lease ownership. A refusal lists
+  what is left; fix it and run the release again. Never force a release to get
+  past a refusal.
 - If you cannot finish, say what is left and where: branch, files, the command
   that fails. The slot stays leased while it is in use; do not abandon it.

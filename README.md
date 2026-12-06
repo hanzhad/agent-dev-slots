@@ -26,6 +26,7 @@ Coding agents made a second need obvious. Several agents working on one checkout
 - When `PNPM_STORE_VOLUME` is set, acquire also re-runs it after the slot is up if `node_modules` has drifted from `pnpm-lock.yaml`; if that re-run fails, acquire warns and the lease stays valid.
 - It sees `WORKSPACE_DIR` (the host path for a directory slot, the literal `slot-workspace` volume name for a volume slot), `COMPOSE_PROJECT_NAME` (`<project>-<slot>`), and `PNPM_STORE_VOLUME` only when the project sets it.
 - It does not see a forge token (`GH_TOKEN` and `GITHUB_TOKEN` are removed from its environment), a credential helper, a signing key, a `/workspace` mount or the engine overlay files; `SLOT_WORKSPACE_VOLUME`, `SLOT_ENV_FILE` and `SLOT_GH_TOKEN` are unset.
+- Because `install.sh` runs without the engine overlay, profiled services it builds do not receive `dev-container.compose-project` labels unless built through `slot_compose`; give such profiled services a shared project-level `image:` tag if you want one image reused across slots, otherwise teardown cleans up per-slot images via `--profile "*"`.
 - So plain `docker compose -f` fails in a volume slot unless the compose file declares the `slot-workspace` volume itself.
 - Its working directory is the caller's, so the script must not rely on it.
 - A nonzero exit aborts with "installing dependencies into '<slot>' failed" before any build.

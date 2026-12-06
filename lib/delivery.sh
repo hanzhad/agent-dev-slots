@@ -122,7 +122,7 @@ branch_check_pr_json() {
     pr_tip=$(echo "$json" | jq -r '.[0].headRefOid')
     pr_num=$(echo "$json" | jq -r '.[0].number')
     if target_is_facts "$dir"; then
-      if beyond=$(slot_sh "$facts_sid" sh -c 'cd "$1" && git cat-file -e "$2" 2>/dev/null && (git rev-list --count "$2..$3" 2>/dev/null || echo "?")' sh "$facts_sub" "$pr_tip" "$branch" 2>/dev/null) && [[ -n "$beyond" ]]; then
+      if beyond=$(slot_exec_stream "$facts_sid" sh -c 'cd "$1" && git cat-file -e "$2" 2>/dev/null && (git rev-list --count "$2..$3" 2>/dev/null || echo "?")' sh "$facts_sub" "$pr_tip" "$branch" 2>/dev/null) && [[ -n "$beyond" ]]; then
         BRANCH_REPORT="$branch: $beyond commits beyond PR #$pr_num"
       else
         BRANCH_REPORT="$branch: tip differs from PR #$pr_num (sha not fetched)"

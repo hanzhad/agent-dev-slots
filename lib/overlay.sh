@@ -25,7 +25,7 @@ discover_overlay_services() {
   local proj="$1" json parsed
   [[ "$OVERLAY_CACHE_PROJ" != "$proj" ]] || return 0
   # no token rides along: this call is not the exec that was handed one
-  json=$(unset GH_TOKEN; COMPOSE_BASE_ONLY=1 slot_compose "" "$proj" config --format json) \
+  json=$(unset GH_TOKEN; COMPOSE_BASE_ONLY=1 slot_compose "" "$proj" --profile "*" config --format json) \
     || die "refusing to start '$proj' without a memory ceiling — 'docker compose config' on its compose files failed (above), so the services to limit are unknown."
   parsed=$(jq -r '
     (.services // {}) as $s

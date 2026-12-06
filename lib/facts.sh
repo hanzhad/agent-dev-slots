@@ -231,7 +231,7 @@ facts_of() {
     fi
     pin_specs=$(facts_pin_specs)
     [[ "$sub" != "." && -n "$sub" ]] || batch_mode=1
-    if ! slot_sh "$sid" sh -c "$FACTS_SCRIPT" sh "$sub" "$fetch" "$DEFAULT_BRANCH" "$COMPOSE_DIR" "$extra_paths" "$batch_mode" "$pin_specs" >"$f.raw.$$" 2>"$f.err.$$"; then
+    if ! slot_exec_stream "$sid" sh -c "$FACTS_SCRIPT" sh "$sub" "$fetch" "$DEFAULT_BRANCH" "$COMPOSE_DIR" "$extra_paths" "$batch_mode" "$pin_specs" >"$f.raw.$$" 2>"$f.err.$$"; then
       echo "⚠ could not read '$sid' ($sub): its container would not run — $(tail -1 "$f.err.$$" 2>/dev/null)" >&2
       echo error >"$f.tmp.$$"
       mv "$f.tmp.$$" "$f"
@@ -365,5 +365,5 @@ merged_oids_cover_tip() {
     if [[ "$oid" =~ ^[0-9a-f]{40,64}$ ]]; then args+=("$oid"); fi
   done <<<"$oids"
   (( ${#args[@]} > 0 )) || return 1
-  slot_sh "$sid" sh -c "$OIDS_COVER_TIP_SCRIPT" sh "$sub" "$tip" "${args[@]}" 2>/dev/null
+  slot_exec_stream "$sid" sh -c "$OIDS_COVER_TIP_SCRIPT" sh "$sub" "$tip" "${args[@]}" 2>/dev/null
 }

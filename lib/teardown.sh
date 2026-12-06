@@ -74,7 +74,7 @@ teardown_dir() {
   esac
   if [[ -f "$(compose_file_of)" ]]; then
     echo "▸ tearing down compose project '$proj'"
-    slot_compose "$proj" down -v --rmi local || true
+    slot_compose "$proj" --profile "*" down -v --rmi local || true
   fi
   remove_slot_images "$proj" || true
 

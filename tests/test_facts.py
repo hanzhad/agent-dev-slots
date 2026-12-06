@@ -26,7 +26,36 @@ verb="" proj="" svc=""
 has_rm=0 has_no_deps=0
 cmd=()
 
-if [[ "${1:-}" == compose ]]; then
+if [[ "${1:-}" == run ]]; then
+  verb="run"
+  i=2
+  while (( i <= $# )); do
+    arg="${!i}"
+    case "$arg" in
+      --rm) has_rm=1 ;;
+      -v)
+        i=$((i + 1))
+        vol_arg="${!i}"
+        if [[ "$vol_arg" == *-workspace:/workspace* ]]; then
+          proj="${vol_arg%%-workspace:/workspace*}"
+        fi
+        ;;
+      --network|--cap-drop|--security-opt|--user|-w)
+        i=$((i + 1))
+        ;;
+      -*) ;;
+      *)
+        i=$((i + 1))
+        while (( i <= $# )); do
+          cmd+=("${!i}")
+          i=$((i + 1))
+        done
+        break
+        ;;
+    esac
+    i=$((i + 1))
+  done
+elif [[ "${1:-}" == compose ]]; then
   i=2
   while (( i <= $# )); do
     arg="${!i}"
@@ -77,6 +106,11 @@ fi
 if [[ "$verb" == exec || "$verb" == run ]]; then
   if [[ -n "${WORKSPACE_DIR:-}" && -d "$WORKSPACE_DIR" ]]; then
     cd "$WORKSPACE_DIR"
+  elif [[ -n "$proj" && -n "${DOCKER_FACTS_SLOTS_DIR:-}" ]]; then
+    sname="${proj#${DOCKER_FACTS_PROJECT_PREFIX:-}-}"
+    if [[ -d "$DOCKER_FACTS_SLOTS_DIR/$sname" ]]; then
+      cd "$DOCKER_FACTS_SLOTS_DIR/$sname"
+    fi
   fi
   if (( ${#cmd[@]} > 0 )); then
     exec "${cmd[@]}"
@@ -153,6 +187,8 @@ exec "$base" "$@"
         env["DEV_CONTAINER_LIB"] = "1"
         env["SCRATCH"] = self.scratch
         env["DOCKER_WRAPPER_LOG"] = self.docker_wrapper_log
+        env["DOCKER_FACTS_SLOTS_DIR"] = self.harness.slots_dir
+        env["DOCKER_FACTS_PROJECT_PREFIX"] = PROJECT_PREFIX
         dev_container = self.harness.script
         preamble = (
             f'. "{dev_container}"\n'
@@ -233,6 +269,20 @@ class TestFactsOf(FactsTestCase):
         self.assertEqual(res.returncode, 0, f"facts_of failed: {res.stderr.decode()}")
         calls = [c for c in self._docker_calls() if c["proj"] == sid]
         self.assertGreater(len(calls), 0, "facts_of never called slot_sh/docker")
+
+    def test_facts_of_stopped_slot_uses_slot_exec_stream_not_compose_run(self):
+        name, sid, slot_dir = self._make_slot("slot-facts-stopped", running=False)
+        git = self._git(slot_dir)
+        git("commit", "--allow-empty", "-m", "init commit")
+
+        self._clear_docker_calls()
+        res = self.run_bash('facts_of "$@"', sid)
+        self.assertEqual(res.returncode, 0, f"facts_of failed: {res.stderr.decode()}")
+        calls = [c for c in self._docker_calls() if c["proj"] == sid]
+        compose_runs = [c for c in calls if c["verb"] == "run" and c["svc"] != ""]
+        self.assertEqual(compose_runs, [], f"unexpected compose run on stopped slot: {compose_runs}")
+        helper_runs = [c for c in calls if c["verb"] == "run" and c["svc"] == ""]
+        self.assertGreater(len(helper_runs), 0, f"expected helper docker run on stopped slot, got: {calls}")
 
     def test_facts_of_caches_result_under_scratch_facts(self):
         name, sid, slot_dir = self._make_slot("slot-cache-file")
@@ -617,6 +667,21 @@ class TestMergedOidsCoverTip(FactsTestCase):
         self.run_bash('merged_oids_cover_tip "$1" "$2" "$3" || true', sid, tip, tip)
         calls = [c for c in self._docker_calls() if c["proj"] == sid]
         self.assertGreater(len(calls), 0, "merged_oids_cover_tip did not invoke slot_sh / docker")
+
+    def test_merged_oids_cover_tip_stopped_slot_uses_slot_exec_stream_not_compose_run(self):
+        name, sid, slot_dir = self._make_slot("slot-cover-stopped", running=False)
+        git = self._git(slot_dir)
+        git("commit", "--allow-empty", "-m", "init")
+        tip = git("rev-parse", "HEAD").stdout.decode().strip()
+
+        self._clear_docker_calls()
+        res = self.run_bash('merged_oids_cover_tip "$1" "$2" "$3" || true', sid, tip, tip)
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        calls = [c for c in self._docker_calls() if c["proj"] == sid]
+        compose_runs = [c for c in calls if c["verb"] == "run" and c["svc"] != ""]
+        self.assertEqual(compose_runs, [], f"unexpected compose run on stopped slot: {compose_runs}")
+        helper_runs = [c for c in calls if c["verb"] == "run" and c["svc"] == ""]
+        self.assertGreater(len(helper_runs), 0, f"expected helper docker run on stopped slot, got: {calls}")
 
 
 class TestFactsScripts(FactsTestCase):

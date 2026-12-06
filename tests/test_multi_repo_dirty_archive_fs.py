@@ -54,7 +54,35 @@ base="$(dirname "$0")/docker-base"
 verb="" proj="" svc=""
 cmd=()
 
-if [[ "${1:-}" == compose ]]; then
+if [[ "${1:-}" == run ]]; then
+  verb="run"
+  i=2
+  while (( i <= $# )); do
+    arg="${!i}"
+    case "$arg" in
+      -v)
+        i=$((i + 1))
+        vol_arg="${!i}"
+        if [[ "$vol_arg" == *-workspace:/workspace* ]]; then
+          proj="${vol_arg%%-workspace:/workspace*}"
+        fi
+        ;;
+      --network|--cap-drop|--security-opt|--user|-w)
+        i=$((i + 1))
+        ;;
+      -*) ;;
+      *)
+        i=$((i + 1))
+        while (( i <= $# )); do
+          cmd+=("${!i}")
+          i=$((i + 1))
+        done
+        break
+        ;;
+    esac
+    i=$((i + 1))
+  done
+elif [[ "${1:-}" == compose ]]; then
   i=2
   while (( i <= $# )); do
     arg="${!i}"
@@ -103,6 +131,11 @@ if [[ "$verb" == exec || "$verb" == run ]]; then
     cd "$WORKSPACE_DIR"
   elif [[ -n "$proj" && -d "$state_dir/volumes/${proj}-workspace" ]]; then
     cd "$state_dir/volumes/${proj}-workspace"
+  elif [[ -n "$proj" && -n "${DOCKER_FACTS_SLOTS_DIR:-}" ]]; then
+    sname="${proj#${DOCKER_FACTS_PROJECT_PREFIX:-}-}"
+    if [[ -d "$DOCKER_FACTS_SLOTS_DIR/$sname" ]]; then
+      cd "$DOCKER_FACTS_SLOTS_DIR/$sname"
+    fi
   fi
   if (( ${#cmd[@]} > 0 )); then
     exec "${cmd[@]}"
@@ -453,6 +486,8 @@ class TestMultiRepoFactsCollection(DevContainerTestCase, MultiRepoSetupMixin):
         env["DEV_CONTAINER_LIB"] = "1"
         env["SCRATCH"] = self.scratch
         env["DOCKER_WRAPPER_LOG"] = self.docker_wrapper_log
+        env["DOCKER_FACTS_SLOTS_DIR"] = self.harness.slots_dir
+        env["DOCKER_FACTS_PROJECT_PREFIX"] = PROJECT_PREFIX
         env["TEST_GIT_URL_MAP"] = self.url_map_file
         env["TEST_GIT_PWD_LOG"] = self.git_pwd_log
         cmd = f'. "$0"\n{script}'
@@ -570,6 +605,24 @@ class TestMultiRepoFactsCollection(DevContainerTestCase, MultiRepoSetupMixin):
 
         calls = [c for c in self._docker_calls() if c["proj"] == sid]
         self.assertEqual(len(calls), 1, f"expected single slot_sh call, got {len(calls)}: {calls}")
+
+        # Stopped slot must use slot_exec_stream (docker run helper), never compose run
+        stopped_dir = self.harness.make_bare_slot("slot-stopped", local_identity=("Bot", "bot@example.com"))
+        stopped_sid = self.harness.slot_project_of("slot-stopped")
+        self._clear_logs()
+        stopped_res = self._run_bash('facts_of "$1"', stopped_sid)
+        self.assertEqual(stopped_res.returncode, 0, output_of(stopped_res))
+        stopped_calls = [c for c in self._docker_calls() if c["proj"] == stopped_sid]
+        self.assertEqual(
+            [c for c in stopped_calls if c["verb"] == "run" and c["svc"] != ""],
+            [],
+            f"unexpected compose run on stopped slot: {stopped_calls}",
+        )
+        self.assertGreater(
+            len([c for c in stopped_calls if c["verb"] == "run" and c["svc"] == ""]),
+            0,
+            f"expected helper docker run on stopped slot: {stopped_calls}",
+        )
 
         root_cache = os.path.join(self.scratch, "facts", sid)
         specs_cache = os.path.join(self.scratch, "facts", f"{sid}__deps_specs")

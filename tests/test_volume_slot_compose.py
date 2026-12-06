@@ -58,7 +58,11 @@ if [[ "${1:-}" == compose ]]; then
   done
 
   if [[ "$verb_seen" == config ]]; then
-    jq -nc '{services: {app: {volumes: [{type: "bind", target: "/workspace"}]}}}'
+    if [[ -n "${STRICT_DOCKER_CONFIG_JSON:-}" ]]; then
+      printf '%s\n' "$STRICT_DOCKER_CONFIG_JSON"
+    else
+      jq -nc '{services: {app: {volumes: [{type: "bind", target: "/workspace"}]}}}'
+    fi
     exit 0
   elif [[ "$verb_seen" == exec ]]; then
     exit 0
@@ -72,6 +76,9 @@ if [[ "${1:-}" == compose ]]; then
     exit 0
   fi
 elif [[ "${1:-}" == volume ]]; then
+  if [[ "${2:-}" == inspect && -n "${STRICT_DOCKER_NO_VOLUME:-}" ]]; then
+    exit 1
+  fi
   exit 0
 fi
 
@@ -339,6 +346,46 @@ class VolumeSlotComposeTestCase(DevContainerTestCase):
         helper_runs = [c for c in calls if c.startswith("run ")]
         self.assertGreaterEqual(len(helper_runs), 3, calls)
         self.assertTrue(any('safe.directory="*"' in c for c in helper_runs), helper_runs)
+
+    def test_discover_overlay_services_passes_profile_star_to_compose_config(self):
+        slot_id = f"{PROJECT_PREFIX}-slot-1"
+        config_json = (
+            '{"services":{'
+            '"app":{"volumes":[{"type":"bind","target":"/workspace"}],"build":{"context":"."}},'
+            '"installer":{"profiles":["install"],"build":{"context":"."}}'
+            '}}'
+        )
+        script = f"""
+        unset DOCKER_STUB_STATE
+        source "{ENGINE}"
+        write_slot_overlay "{slot_id}"
+        cat "$SLOT_OVERLAY_PATH"
+        """
+        proc = self._call_bash(script, STRICT_DOCKER_CONFIG_JSON=config_json)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        with open(self.strict_calls_log, encoding="utf-8") as f:
+            calls = [l.strip() for l in f if l.strip()]
+        config_calls = [c for c in calls if c.startswith("compose ") and " config " in f" {c} "]
+        self.assertEqual(len(config_calls), 1, calls)
+        self.assertIn(" --profile * config ", f" {config_calls[0]} ", config_calls)
+        overlay = proc.stdout.decode()
+        self.assertIn("installer:\n    build:\n      labels:\n        dev-container.compose-project:", overlay)
+
+    def test_teardown_dir_passes_profile_star_to_compose_down(self):
+        slot_id = f"{PROJECT_PREFIX}-slot-1"
+        script = f"""
+        unset DOCKER_STUB_STATE
+        source "{ENGINE}"
+        teardown_dir "{slot_id}"
+        """
+        proc = self._call_bash(script, STRICT_DOCKER_STOPPED="1", STRICT_DOCKER_NO_VOLUME="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        with open(self.strict_calls_log, encoding="utf-8") as f:
+            calls = [l.strip() for l in f if l.strip()]
+        down_calls = [c for c in calls if c.startswith("compose ") and " down " in f" {c} "]
+        self.assertEqual(len(down_calls), 1, calls)
+        self.assertIn(" --profile * down ", f" {down_calls[0]} ", down_calls)
+        self.assertIn("--rmi local", down_calls[0])
 
 
 if __name__ == "__main__":

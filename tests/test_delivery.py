@@ -1892,5 +1892,48 @@ class DocsRepoSitsAtMastersPin(ListVerdictTestCase):
         self.assertIn("off-pin", self._row_line(stdout, "ahead"), stdout)
 
 
+class TestDeliveryFactsStoppedSlot(DevContainerTestCase):
+    def test_branch_check_pr_json_stopped_slot_uses_slot_exec_stream_not_compose_run(self):
+        from test_volume_slot_compose import STRICT_DOCKER_STUB
+
+        self.harness.build_fixture_repo()
+        calls_log = os.path.join(self.harness.tmp, "strict_docker_calls.log")
+        self.harness._write_stub("docker", STRICT_DOCKER_STUB)
+        self.harness._write_stub(
+            "gh",
+            "#!/usr/bin/env bash\n"
+            'echo \'[{"headRefOid":"0000000000000000000000000000000000000000","state":"OPEN","number":99,"mergeCommit":null}]\'\n',
+        )
+        facts_target = os.path.join(self.harness.tmp, "facts-target")
+        with open(facts_target, "w", encoding="utf-8") as handle:
+            handle.write("norepo\n")
+        cache_file = os.path.join(self.harness.tmp, "delivered-cache")
+        closed_cache = os.path.join(self.harness.tmp, "closed-cache")
+        sid = f"{PROJECT_PREFIX}-slot-1"
+        tip = "1111111111111111111111111111111111111111"
+
+        env = self.harness._env({"STRICT_DOCKER_CALLS_LOG": calls_log, "STRICT_DOCKER_STOPPED": "1"})
+        env["DEV_CONTAINER_LIB"] = "1"
+        script = (
+            f'. "{self.harness.script}"\n'
+            'branch_check_pr_json "$1" "feat/x" "$2" "acme/repo" "origin/main" "$3" "$4" "0" "$5" "." "1" || true\n'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script, "test", facts_target, tip, cache_file, closed_cache, sid],
+            cwd=self.harness.fixture_repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        with open(calls_log, encoding="utf-8") as handle:
+            calls = [line.strip() for line in handle if line.strip()]
+        compose_runs = [c for c in calls if c.startswith("compose ") and " run " in f" {c} "]
+        self.assertEqual(compose_runs, [], f"unexpected compose run on stopped slot: {compose_runs}")
+        helper_runs = [c for c in calls if c.startswith("run ")]
+        self.assertGreater(len(helper_runs), 0, f"expected helper docker run on stopped slot: {calls}")
+
+
 if __name__ == "__main__":
     unittest.main()

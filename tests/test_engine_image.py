@@ -1,16 +1,20 @@
 import os
 import re
+import subprocess
 import unittest
 
 from harness import REPO_ROOT
 
 DOCKERFILE = os.path.join(REPO_ROOT, "image", "Dockerfile")
 TOOLS = os.path.join(REPO_ROOT, "image", "tools.txt")
+ENTRYPOINT = os.path.join(REPO_ROOT, "image", "engine-box-entrypoint.sh")
 
 # What the engine needs at run time, by the package that carries it.
 REQUIRED = {
     "bash", "coreutils", "git", "jq", "docker-cli", "docker-cli-compose",
-    "docker-cli-buildx", "openssh-keygen", "openssl", "curl", "tar", "tini", "github-cli", "perl",
+    "docker-cli-buildx", "openssh-keygen", "openssh-server", "openssh-client",
+    "openssl", "curl", "tar", "tini", "github-cli", "perl",
+    "python3", "ripgrep", "su-exec", "util-linux",
 }
 
 
@@ -64,6 +68,23 @@ class EngineImageDefinition(unittest.TestCase):
         text = "\n".join(read_lines(DOCKERFILE))
         self.assertRegex(text, r"(?m)^ENV\s+.*\bDOCKER_BUILDKIT=1\b")
         self.assertRegex(text, r"(?m)^ENV\s+.*\bBUILDX_NO_DEFAULT_ATTESTATIONS=1\b")
+
+    def test_engine_box_entrypoint_exists_and_uses_bash(self):
+        self.assertTrue(os.path.isfile(ENTRYPOINT), f"{ENTRYPOINT} does not exist")
+        self.assertTrue(os.access(ENTRYPOINT, os.X_OK), f"{ENTRYPOINT} is not executable")
+        lines = read_lines(ENTRYPOINT)
+        self.assertTrue(lines and lines[0] == "#!/usr/bin/env bash", lines[:1])
+
+    def test_engine_box_entrypoint_non_root_passthrough(self):
+        if os.getuid() == 0:
+            self.skipTest("non-root passthrough requires non-root uid")
+        self.assertTrue(os.path.isfile(ENTRYPOINT), f"{ENTRYPOINT} does not exist")
+        res = subprocess.run(
+            ["bash", ENTRYPOINT, "sh", "-c", "echo passthrough-ok"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "passthrough-ok")
 
 
 if __name__ == "__main__":

@@ -310,7 +310,11 @@ cmd_adopt() {
     esac
   done
   if [[ -z "$target" ]]; then
-    target=${DEV_CONTAINER_CALLER_PWD:-}
+    if [[ -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
+      target=$DEV_CONTAINER_CALLER_PWD
+    elif engine_in_container; then
+      target=$(pwd -P)
+    fi
     [[ -n "$target" ]] || die "adopt was not given a checkout directory and DEV_CONTAINER_CALLER_PWD is not set"
   elif [[ "$target" != /* && -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
     target="${DEV_CONTAINER_CALLER_PWD%/}/$target"

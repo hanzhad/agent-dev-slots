@@ -8,9 +8,15 @@ docker-cli          # the client; the daemon is the host's, through the mounted 
 docker-cli-compose  # docker compose, for the slot stacks
 docker-cli-buildx   # BuildKit builder for docker compose build
 openssh-keygen      # lease keys
+openssh-server      # sshd for the self-contained engine box
+openssh-client      # ssh client for remote/container operations
 openssl             # signing for the project's own key files
 curl                # HTTP calls the engine makes
 tar                 # moving files into and out of slots
 tini                # the entrypoint: reaps children, forwards signals
 github-cli          # gh, for pull requests and merged-branch proofs
 perl                # flock for projects whose install scripts call it through perl
+python3             # helper scripts and test runners
+ripgrep             # fast code search inside the engine box
+su-exec             # privilege drop in engine-box-entrypoint.sh
+util-linux          # real flock -w for pr-gate.sh --merge (BusyBox flock rejects -w)

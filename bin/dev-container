@@ -60,6 +60,8 @@ source "$lib_dir/allow-hosts.sh"
 source "$lib_dir/migrate-names.sh"
 # shellcheck source=../lib/repos.sh
 source "$lib_dir/repos.sh"
+# shellcheck source=../lib/forge-credential.sh
+source "$lib_dir/forge-credential.sh"
 
 if [[ "${1:-}" == project ]]; then
   shift
@@ -122,14 +124,14 @@ BASE_PROCS=${BASE_PROCS:-"docker-init sleep sshd ps sh bash entrypoint.sh"}
 
 STATE=${DEV_CONTAINER_HOME:-$HOME/.dev-containers}
 state_error=""
-if [[ "${1:-}" != adopt && "${1:-}" != unlock && "${1:-}" != status ]]; then
+if [[ "${1:-}" != adopt && "${1:-}" != unlock && "${1:-}" != status && "${1:-}" != auth-unlock && "${1:-}" != lease-check ]]; then
   mkdir -p "$STATE/leases" "$STATE/lease-tokens" "$STATE/keys" "$STATE/rescue" "$STATE/seen" "$STATE/delivered" "$STATE/closed" "$STATE/parked" "$STATE/env" "$STATE/ports" "$STATE/activity" "$STATE/overlays" 2>/dev/null \
     || state_error="cannot create the state directory $STATE"
   [[ -n "$state_error" ]] || chmod 700 "$STATE/lease-tokens" 2>/dev/null || true
 fi
 LOCK_DIR="$STATE/lock"
 
-[[ -z "$state_error" || "${1:-}" == doctor || "${1:-}" == adopt || "${1:-}" == unlock || "${1:-}" == status ]] || die "$state_error"
+[[ -z "$state_error" || "${1:-}" == doctor || "${1:-}" == adopt || "${1:-}" == unlock || "${1:-}" == status || "${1:-}" == auth-unlock || "${1:-}" == lease-check ]] || die "$state_error"
 [[ $# -ge 1 || "${DEV_CONTAINER_LIB:-}" == 1 ]] || usage
 if [[ "${DEV_CONTAINER_LIB:-}" == 1 ]]; then
   verb=""
@@ -148,7 +150,7 @@ for arg in "$@"; do
   fi
 done
 
-[[ "$verb" == adopt || "$verb" == doctor || "$verb" == unlock || "$verb" == status || "$verb" == migrate-names ]] || boot_check
+[[ "$verb" == adopt || "$verb" == doctor || "$verb" == unlock || "$verb" == status || "$verb" == migrate-names || "$verb" == lease-check || "$verb" == auth-unlock ]] || boot_check
 
 projects_root=${DEV_CONTAINER_PROJECTS_ROOT:-}
 outside_root() {
@@ -186,6 +188,12 @@ elif [[ "$verb" == adopt ]]; then
   cmd_adopt "$@"
 elif [[ "$verb" == migrate-names ]]; then
   cmd_migrate_names "$@"
+elif [[ "$verb" == lease-check ]]; then
+  cmd_lease_check "$@"
+  exit 0
+elif [[ "$verb" == auth-unlock ]]; then
+  cmd_auth_unlock "$@"
+  exit 0
 fi
 
 self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -197,6 +205,12 @@ fi
 # The checkout this acts on is the directory the caller was in, seen at the same
 # path here, and it must sit under the one projects root the engine was installed with.
 caller_pwd=${DEV_CONTAINER_CALLER_PWD:-}
+if [[ -z "$caller_pwd" ]] && engine_in_container; then
+  local_pwd=$(pwd -P)
+  if [[ "$local_pwd" != "${projects_root%/}" ]]; then
+    caller_pwd=$local_pwd
+  fi
+fi
 [[ -n "$caller_pwd" ]] || die "dev-container was not told which directory it was run from, and it never guesses one — run it through dev-container-thin, which passes it."
 # Before any git call: a directory the engine cannot see would only read as "not a checkout".
 outside_root "$caller_pwd"
@@ -213,7 +227,9 @@ SLOT_ENV_KEYS=${SLOT_ENV_KEYS:-}
 SLOT_COPY_FILES=${SLOT_COPY_FILES:-}
 SLOT_MOUNT_DIRS=${SLOT_MOUNT_DIRS:-}
 SLOT_OVERLAYS=${SLOT_OVERLAYS:-}
-FORGE_AUTH=""
+if [[ "${DEV_CONTAINER_LIB:-}" != 1 ]]; then
+  FORGE_AUTH=""
+fi
 FORGE_AUTH_FILE=""
 LIVE_ENV_FILE=""
 LIVE_SERVICE=""
@@ -296,8 +312,6 @@ source "$lib_dir/repos-volume.sh"
 source "$lib_dir/delivery.sh"
 # shellcheck source=../lib/agent-auth.sh
 source "$lib_dir/agent-auth.sh"
-# shellcheck source=../lib/forge-credential.sh
-source "$lib_dir/forge-credential.sh"
 # shellcheck source=../lib/toolbox.sh
 source "$lib_dir/toolbox.sh"
 # shellcheck source=../lib/overlay.sh

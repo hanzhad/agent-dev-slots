@@ -48,6 +48,71 @@ forge_host_app_token() {
   ( agent_installation_token >&2 && printf '%s' "$AGENT_TOKEN" )
 }
 
+forge_ram_dir() {
+  printf '%s' "${DEV_CONTAINER_RUN_DIR:-/run/dev-container}"
+}
+
+forge_ram_gh_token() {
+  local file="$(forge_ram_dir)/gh-token" tok=""
+  [[ -f "$file" ]] || return 1
+  IFS= read -r tok <"$file" 2>/dev/null || true
+  tok=${tok%$'\r'}
+  [[ -n "$tok" ]] || return 1
+  printf '%s' "$tok"
+}
+
+cmd_auth_unlock() {
+  local mode="" proj_name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --gh)
+        [[ -z "$mode" ]] || die "auth-unlock: pass either --gh or --project <name>"
+        mode=gh
+        shift ;;
+      --project)
+        [[ $# -ge 2 ]] || die "auth-unlock: --project requires a name"
+        [[ -z "$mode" ]] || die "auth-unlock: pass either --gh or --project <name>"
+        mode=project
+        proj_name="$2"
+        shift 2 ;;
+      --project=*)
+        [[ -z "$mode" ]] || die "auth-unlock: pass either --gh or --project <name>"
+        mode=project
+        proj_name="${1#--project=}"
+        shift ;;
+      *)
+        die "Usage: $CALLER auth-unlock [--gh | --project <name>]" ;;
+    esac
+  done
+  [[ -n "$mode" ]] || die "Usage: $CALLER auth-unlock [--gh | --project <name>]"
+  if [[ "$mode" == project ]]; then
+    [[ "$proj_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "auth-unlock: invalid project name"
+  fi
+
+  local payload=""
+  payload=$(cat)
+  [[ -n "${payload//[[:space:]]/}" ]] || die "auth-unlock: empty secret on stdin"
+
+  local run_dir dest tmp
+  run_dir=$(forge_ram_dir)
+  mkdir -p -m 700 "$run_dir"
+  if [[ "$mode" == gh ]]; then
+    dest="$run_dir/gh-token"
+    payload=${payload%$'\n'}
+    payload=${payload%$'\r'}
+  else
+    dest="$run_dir/project-$proj_name"
+  fi
+  tmp=$(umask 077; mktemp "$run_dir/.unlock.XXXXXX") || die "auth-unlock: cannot create temp file in $run_dir"
+  if [[ "$mode" == gh ]]; then
+    printf '%s\n' "$payload" >"$tmp"
+  else
+    printf '%s' "$payload" >"$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
 # Sets FORGE_HOST_SECRET. 0: loaded. 1: the project has no FORGE_AUTH. 2: it has
 # one and the secret could not be had; the reason is on stderr.
 forge_host_credential_load() {
@@ -56,7 +121,10 @@ forge_host_credential_load() {
   case "${FORGE_AUTH:-}" in
     "") FORGE_HOST_STATE=none; return 1 ;;
     token)
-      FORGE_HOST_SECRET=$(auth_value GH_TOKEN) || FORGE_HOST_SECRET=""
+      FORGE_HOST_SECRET=$(forge_ram_gh_token) || FORGE_HOST_SECRET=""
+      if [[ -z "$FORGE_HOST_SECRET" ]]; then
+        FORGE_HOST_SECRET=$(auth_value GH_TOKEN) || FORGE_HOST_SECRET=""
+      fi
       if [[ -z "$FORGE_HOST_SECRET" ]]; then
         echo "FORGE_AUTH=token: $(agent_auth_file) is missing: GH_TOKEN — host-side git and gh need it; add it there." >&2
       fi ;;

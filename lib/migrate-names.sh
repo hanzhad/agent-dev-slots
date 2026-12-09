@@ -94,7 +94,11 @@ migrate_rewrite() {
 migrate_resolve_root() {
   local target="$1" common_dir root
   if [[ -z "$target" ]]; then
-    target=${DEV_CONTAINER_CALLER_PWD:-}
+    if [[ -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
+      target=$DEV_CONTAINER_CALLER_PWD
+    elif engine_in_container; then
+      target=$(pwd -P)
+    fi
     [[ -n "$target" ]] || die "migrate-names was not given a checkout directory and DEV_CONTAINER_CALLER_PWD is not set"
   elif [[ "$target" != /* && -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
     target="${DEV_CONTAINER_CALLER_PWD%/}/$target"

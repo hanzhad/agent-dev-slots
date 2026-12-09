@@ -473,3 +473,89 @@ fmt_duration() {
     printf '%dm' $(( secs / 60 ))
   fi
 }
+
+lease_check_normalize_project_root() {
+  local p="${1//\\//}" root_base="${DEV_CONTAINER_PROJECTS_ROOT:-}" common
+  root_base=${root_base%/}
+  while [[ "$p" == */ && "$p" != / ]]; do p=${p%/}; done
+  if [[ -n "$root_base" && "$p" != "$root_base"/* && "$p" != "$root_base" ]]; then
+    if [[ "$p" == "~/Projects/"* ]]; then
+      p="$root_base/${p#"~/Projects/"}"
+    elif [[ "$p" =~ (^|/)(IdeaProjects|Projects)/(.+)$ ]]; then
+      p="$root_base/${BASH_REMATCH[3]}"
+    elif [[ "$p" == "~/"* && -n "${HOME:-}" ]]; then
+      p="${HOME%/}/${p#~/}"
+    fi
+  fi
+  if [[ -d "$p" ]]; then
+    if common=$(git -C "$p" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+      p=$(dirname "$common")
+    fi
+  fi
+  engine_path_normalise "$p"
+}
+
+cmd_lease_check() {
+  local sid="" proj_root="" session="" token_sha=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --project-root)
+        [[ $# -ge 2 ]] || die "lease-check: --project-root requires a path"
+        proj_root="$2"
+        shift 2 ;;
+      --project-root=*)
+        proj_root="${1#--project-root=}"
+        shift ;;
+      --session)
+        [[ $# -ge 2 ]] || die "lease-check: --session requires an id"
+        session="$2"
+        shift 2 ;;
+      --session=*)
+        session="${1#--session=}"
+        shift ;;
+      --token-sha256)
+        [[ $# -ge 2 ]] || die "lease-check: --token-sha256 requires a digest"
+        token_sha="$2"
+        shift 2 ;;
+      --token-sha256=*)
+        token_sha="${1#--token-sha256=}"
+        shift ;;
+      -*)
+        die "lease-check: unknown flag: $1" ;;
+      *)
+        [[ -z "$sid" ]] || die "lease-check: unexpected argument: $1"
+        sid="$1"
+        shift ;;
+    esac
+  done
+  [[ -n "$sid" && -n "$proj_root" && -n "$session" ]] || \
+    die "Usage: $CALLER lease-check <slot> --project-root <path> --session <id> [--token-sha256 <hex64>]"
+
+  idle_limit_load
+  local lease="$STATE/leases/$sid.json"
+  [[ -f "$lease" ]] || die "lease-check: no lease for '$sid'"
+  if [[ -n "$(lease_field "$lease" setup)" && ! -f "$STATE/lease-tokens/$sid" ]]; then
+    die "lease-check: '$sid' is a pending setup reservation without a live token file"
+  fi
+  lease_is_live "$lease" || die "lease-check: lease for '$sid' is not live"
+
+  local norm_arg norm_lease
+  norm_arg=$(lease_check_normalize_project_root "$proj_root")
+  norm_lease=$(engine_path_normalise "$(lease_field "$lease" repo_root)")
+  [[ -n "$norm_lease" && "$norm_arg" == "$norm_lease" ]] || \
+    die "lease-check: project-root mismatch for '$sid'"
+
+  local owner lease_sess
+  owner=$(lease_field "$lease" owner)
+  lease_sess=$(session_owner_ref "$owner" || true)
+  [[ -n "$lease_sess" ]] || die "lease-check: lease for '$sid' has no session owner"
+  [[ "${lease_sess#local_}" == "${session#local_}" ]] || \
+    die "lease-check: session mismatch for '$sid'"
+
+  if [[ -n "$token_sha" ]]; then
+    local want_sha
+    want_sha=$(lease_field "$lease" lease_token_sha256 2>/dev/null || true)
+    [[ -n "$want_sha" && "${want_sha,,}" == "${token_sha,,}" ]] || \
+      die "lease-check: token sha256 mismatch for '$sid'"
+  fi
+}

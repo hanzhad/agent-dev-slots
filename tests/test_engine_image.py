@@ -1,16 +1,20 @@
 import os
 import re
+import subprocess
 import unittest
 
 from harness import REPO_ROOT
 
 DOCKERFILE = os.path.join(REPO_ROOT, "image", "Dockerfile")
 TOOLS = os.path.join(REPO_ROOT, "image", "tools.txt")
+ENTRYPOINT = os.path.join(REPO_ROOT, "image", "engine-box-entrypoint.sh")
 
 # What the engine needs at run time, by the package that carries it.
 REQUIRED = {
     "bash", "coreutils", "git", "jq", "docker-cli", "docker-cli-compose",
-    "docker-cli-buildx", "openssh-keygen", "openssl", "curl", "tar", "tini", "github-cli", "perl",
+    "docker-cli-buildx", "openssh-keygen", "openssh-server", "openssh-client",
+    "openssl", "curl", "tar", "tini", "github-cli", "perl", "python3",
+    "ripgrep", "su-exec", "util-linux",
 }
 
 
@@ -64,6 +68,28 @@ class EngineImageDefinition(unittest.TestCase):
         text = "\n".join(read_lines(DOCKERFILE))
         self.assertRegex(text, r"(?m)^ENV\s+.*\bDOCKER_BUILDKIT=1\b")
         self.assertRegex(text, r"(?m)^ENV\s+.*\bBUILDX_NO_DEFAULT_ATTESTATIONS=1\b")
+
+    def test_engine_box_entrypoint_exists_is_executable_and_invoked_by_tini(self):
+        self.assertTrue(os.path.isfile(ENTRYPOINT), f"{ENTRYPOINT} does not exist")
+        self.assertTrue(os.access(ENTRYPOINT, os.X_OK), f"{ENTRYPOINT} is not executable")
+        lines = read_lines(ENTRYPOINT)
+        self.assertTrue(lines and lines[0] == "#!/usr/bin/env bash", lines[:1])
+        text = "\n".join(read_lines(DOCKERFILE))
+        self.assertIn("engine-box-entrypoint.sh", text)
+        entry = [line for line in read_lines(DOCKERFILE) if line.upper().startswith("ENTRYPOINT")]
+        self.assertEqual(len(entry), 1, entry)
+        self.assertIn("tini", entry[0])
+        self.assertIn("engine-box-entrypoint.sh", entry[0])
+
+    @unittest.skipIf(os.geteuid() == 0, "non-root passthrough test requires non-root uid")
+    def test_engine_box_entrypoint_passes_through_immediately_when_non_root(self):
+        self.assertTrue(os.path.isfile(ENTRYPOINT), f"{ENTRYPOINT} does not exist")
+        result = subprocess.run(
+            [ENTRYPOINT, "echo", "passthrough-ok"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "passthrough-ok")
 
 
 if __name__ == "__main__":

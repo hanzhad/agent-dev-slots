@@ -355,5 +355,81 @@ class FastCleanAndReleaseNeedNoToken(UnlockCase):
         self.assertIn("locked", self.output(self.engine("check")).lower())
 
 
+class AuthUnlock(UnlockCase):
+    """Repo-less `dev-container auth-unlock [--gh | --project <name>]` stores RAM-only tokens."""
+
+    def auth_unlock(self, token=TOKEN, *args, **extra):
+        body = token if token.endswith("\n") else token + "\n"
+        return self.engine("auth-unlock", *args, input_text=body, **extra)
+
+    def test_auth_unlock_help_prints_usage(self):
+        result = self.engine("auth-unlock", "--help")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("auth-unlock", result.stdout.decode())
+
+    def test_auth_unlock_gh_stores_0600_in_run_dir_and_unlocks_check(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.write_lease("slot-1", self.harness.fixture_repo)
+        self.plant_rescue_file("demo-slot-1-20200101-000000-1.bundle", days_old=60)
+
+        res = self.auth_unlock(TOKEN, "--gh")
+        self.assertEqual(res.returncode, 0, self.output(res))
+        files = self.run_files()
+        self.assertTrue(files)
+        for _, mode, _ in files:
+            self.assertEqual(mode, 0o600)
+        self.assertTrue(any(TOKEN in content for _, _, content in files), files)
+        self.assert_no_leak(res)
+
+        checked = self.engine("check")
+        self.assertEqual(checked.returncode, 0, self.output(checked))
+        self.assertIn(TOKEN, self.gh_tokens())
+
+        self.clear_run_dir()
+        self.clear_gh_logs()
+        after_restart = self.engine("check", DEV_CONTAINER_BOOT_ID="boot-b")
+        self.assertIn("locked", self.output(after_restart).lower())
+        self.assertEqual(self.gh_tokens(), [])
+
+    def test_auth_unlock_project_stores_project_secret_without_overwriting_gh(self):
+        proj_secret = "proj-secret-SENTINEL_11_PROJ"
+        self.assertEqual(self.auth_unlock(TOKEN, "--gh").returncode, 0)
+        res = self.auth_unlock(proj_secret, "--project", "demo-proj")
+        self.assertEqual(res.returncode, 0, self.output(res))
+        files = self.run_files()
+        self.assertEqual(len(files), 2, files)
+        for _, mode, _ in files:
+            self.assertEqual(mode, 0o600)
+        contents = [c.strip() for _, _, c in files]
+        self.assertIn(TOKEN, contents)
+        self.assertIn(proj_secret, contents)
+        self.assertNotIn(proj_secret, self.output(res))
+        for root, _, names in os.walk(self.state):
+            for name in names:
+                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as handle:
+                    self.assertNotIn(proj_secret, handle.read())
+
+    def test_auth_unlock_refuses_argv_secret_empty_stdin_and_bad_project_names(self):
+        self.assertEqual(self.auth_unlock(OLD_TOKEN, "--gh").returncode, 0)
+        for bad_args, stdin_text in (
+            (("auth-unlock", TOKEN), None),
+            (("auth-unlock", "--gh", TOKEN), TOKEN + "\n"),
+            (("auth-unlock", "--gh"), ""),
+            (("auth-unlock", "--gh"), "   \n"),
+            (("auth-unlock", "--project", "../escape"), TOKEN + "\n"),
+            (("auth-unlock", "--project", "a/b"), TOKEN + "\n"),
+            (("auth-unlock", "--project"), TOKEN + "\n"),
+            (("auth-unlock", "--unknown-flag"), TOKEN + "\n"),
+        ):
+            with self.subTest(bad_args=bad_args, stdin_text=repr(stdin_text)):
+                res = self.engine(*bad_args, input_text=stdin_text)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn(TOKEN, self.output(res))
+
+        files = self.run_files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0][2].strip(), OLD_TOKEN)
+
+
 if __name__ == "__main__":
     unittest.main()

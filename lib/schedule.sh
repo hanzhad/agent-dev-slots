@@ -256,23 +256,64 @@ forge_token_read() {
   FORGE_TOKEN=$tok
 }
 
-cmd_unlock() {
-  [[ $# -eq 0 ]] || die "unlock takes no arguments — pipe the token on standard input: ... | $CALLER unlock"
-  [[ ! -t 0 ]] || die "unlock reads the token from standard input, not a terminal: ... | $CALLER unlock"
+run_dir_write_secret() {
+  local target="$1" label="$2"
+  [[ ! -t 0 ]] || die "$label reads the token from standard input, not a terminal: ... | $CALLER $label"
   local line="" dir tmp
   IFS= read -r line || true
   line=${line%$'\r'}
   line="${line#${line%%[![:space:]]*}}"
   line="${line%${line##*[![:space:]]}}"
-  [[ -n "$line" ]] || die "unlock: standard input carried no token."
+  [[ -n "$line" ]] || die "$label: standard input carried no token."
   dir=$(run_dir_of)
   mkdir -p -m 700 "$dir"
-  tmp=$(umask 077; mktemp "$dir/.token.XXXXXX") || die "unlock: cannot write to $dir."
+  tmp=$(umask 077; mktemp "$dir/.token.XXXXXX") || die "$label: cannot write to $dir."
   chmod 600 "$tmp"
-  if ! { printf '%s\n' "$line" >"$tmp" && mv "$tmp" "$(forge_token_file)"; }; then
+  if ! { printf '%s\n' "$line" >"$tmp" && mv "$tmp" "$target"; }; then
     rm -f "$tmp"
-    die "unlock: could not store the token in $dir."
+    die "$label: could not store the token in $dir."
   fi
+}
+
+cmd_unlock() {
+  [[ $# -eq 0 ]] || die "unlock takes no arguments — pipe the token on standard input: ... | $CALLER unlock"
+  [[ ! -t 0 ]] || die "unlock reads the token from standard input, not a terminal: ... | $CALLER unlock"
+  run_dir_write_secret "$(forge_token_file)" "unlock"
+  exit 0
+}
+
+cmd_auth_unlock() {
+  local mode="gh" proj="" target=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --gh)
+        mode="gh"
+        shift
+        ;;
+      --project)
+        [[ $# -ge 2 ]] || die "auth-unlock: --project needs a name"
+        mode="project"
+        proj="$2"
+        shift 2
+        ;;
+      --project=*)
+        mode="project"
+        proj="${1#--project=}"
+        shift
+        ;;
+      *)
+        die "Usage: $CALLER auth-unlock [--gh | --project <name>]"
+        ;;
+    esac
+  done
+  if [[ "$mode" == "project" ]]; then
+    [[ -n "$proj" && "$proj" =~ ^[A-Za-z0-9._-]+$ && "$proj" != .* && "$proj" != *..* ]] \
+      || die "auth-unlock: invalid project name '$proj'"
+    target="$(run_dir_of)/project-${proj}"
+  else
+    target=$(forge_token_file)
+  fi
+  run_dir_write_secret "$target" "auth-unlock"
   exit 0
 }
 

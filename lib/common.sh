@@ -25,6 +25,8 @@ Usage: $CALLER acquire --for <holder> [--as '<name> [<ref>]'] [--ephemeral] [--t
        $CALLER clean [<slot>] [--all] — fast clean abandoned slots to local archives without network
        $CALLER resume <branch or lease> — restore work from an archive, report a live slot, or take a slot from remote
        $CALLER unlock — read a read-only forge token from standard input into the engine's tmpfs
+       $CALLER auth-unlock [--gh | --project <name>] — read a GitHub or project secret from standard input into the engine's RAM tmpfs
+       $CALLER lease-check <slot> --project-root <path> --session <id> [--token-sha256 <hex64>] — verify a live slot lease for a session without a local checkout
        $CALLER clean [fast] — run fast clean on demand (reaps inactive leases across all projects)
        $CALLER status [--json] [--project <repo_root_or_label>] — report status of engine, live slots, cleaners, and archives
        $CALLER check [slow] — run the slow archive check when unlocked; reports locked and skips when no token is held

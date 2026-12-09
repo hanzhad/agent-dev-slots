@@ -152,9 +152,17 @@ forge_gh() {
   local rc=0
   forge_host_credential_load || rc=$?
   (( rc != 2 )) || return 1
+  local FORGE_TOKEN=""
+  if (( rc == 1 )) && [[ -z "${GH_TOKEN:-}" ]] && declare -F forge_token_read >/dev/null 2>&1; then
+    forge_token_read || FORGE_TOKEN=""
+  fi
   (
     export GH_PROMPT_DISABLED=1
-    (( rc != 0 )) || export GH_TOKEN="$FORGE_HOST_SECRET"
+    if (( rc == 0 )); then
+      export GH_TOKEN="$FORGE_HOST_SECRET"
+    elif [[ -n "$FORGE_TOKEN" ]]; then
+      export GH_TOKEN="$FORGE_TOKEN"
+    fi
     exec gh "$@"
   )
 }

@@ -116,6 +116,8 @@ class RealEngineCase(unittest.TestCase):
 
     def cleanup_docker(self):
         docker("rm", "-f", self.name, check=False)
+        for suffix in ("projects", "state", "home"):
+            docker("volume", "rm", "-f", f"{self.name}-{suffix}", check=False)
         if self.fresh_image:
             docker("rmi", "-f", self.image, check=False)
 

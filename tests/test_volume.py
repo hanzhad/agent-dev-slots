@@ -789,7 +789,7 @@ exec "{real_stub}" "$@"
              "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "add env examples"],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        with open(os.path.join(repo, ".devcontainer", ".env"), "w", encoding="utf-8") as handle:
+        with open(os.path.join(repo, ".devcontainer", ".env"), "a", encoding="utf-8") as handle:
             handle.write("GH_TOKEN=secret_value_should_not_stream\n")
 
         capture_dir = os.path.join(self.harness.tmp, "capture-normal")

@@ -695,6 +695,13 @@ case "${1:-}" in
       vol="${vol:-${SLOT_WORKSPACE_VOLUME:-${project}-workspace}}"
       voldir="$state_dir/volumes/$vol"
       mkdir -p "$voldir"
+      tmp_src=""
+      if [[ -z "$src" && ! -t 0 ]]; then
+        tmp_src=$(mktemp -d)
+        if tar -C "$tmp_src" -xpf - 2>/dev/null && [[ -e "$tmp_src/.git" ]]; then
+          src="$tmp_src"
+        fi
+      fi
       src="${src:-$proj_dir}"
       if [[ -n "$src" && -d "$src" ]]; then
         if [[ ! -d "$voldir/.git" ]]; then
@@ -713,6 +720,7 @@ case "${1:-}" in
           git -C "$voldir" remote set-url origin "$origin" 2>/dev/null || true
         fi
       fi
+      [[ -z "$tmp_src" ]] || rm -rf "$tmp_src"
       exit 0
     fi
     if [[ -n "$vol" ]]; then

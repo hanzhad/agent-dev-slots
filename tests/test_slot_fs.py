@@ -15,6 +15,7 @@ from harness import (
     DevContainerHarness,
     DevContainerTestCase,
     PROJECT_PREFIX,
+    REPO_ROOT,
     project_env_text,
 )
 
@@ -57,9 +58,9 @@ class SlotFsTestCase(DevContainerTestCase):
             os.rename(docker_bin, docker_base)
             self.harness._write_stub("docker", DOCKER_CAPTURE_WRAPPER)
 
-    def build_repo(self, extra_files=None, slot_copy_files=None, untracked_files=None):
+    def build_repo(self, extra_files=None, slot_copy_files=None, untracked_files=None, project_env_overrides=None):
         self._install_docker_capture_wrapper()
-        overrides = {}
+        overrides = dict(project_env_overrides or {})
         if slot_copy_files is not None:
             overrides["SLOT_COPY_FILES"] = slot_copy_files
         proj_env = project_env_text(**overrides)
@@ -107,11 +108,13 @@ class SlotFsTestCase(DevContainerTestCase):
         with open(path, encoding="utf-8") as handle:
             return handle.read().strip()
 
-    def run_fs(self, op, slot, payload, capture_dir=None, harness=None):
+    def run_fs(self, op, slot, payload, capture_dir=None, harness=None, port_overrides=None):
         target = harness or self.harness
-        overrides = {"DOCKER_CAPTURE_DIR": capture_dir} if capture_dir else None
+        overrides = dict(port_overrides or {})
+        if capture_dir:
+            overrides["DOCKER_CAPTURE_DIR"] = capture_dir
         raw = json.dumps(payload).encode("utf-8")
-        return target.run("fs", op, slot, "--stdin-json", port_overrides=overrides, input=raw)
+        return target.run("fs", op, slot, "--stdin-json", port_overrides=overrides or None, input=raw)
 
     def assert_fs_ok(self, result, context=""):
         stdout = result.stdout.decode("utf-8", errors="replace")
@@ -1009,6 +1012,436 @@ class SlotFsSecurityBoundaries(SlotFsTestCase):
         rel = self.harness.run("release", name, "--for", "holder-gate")
         self.assertEqual(rel.returncode, 0, rel.stderr.decode())
         self.assert_fs_refused(self.run_fs("read", name, {"path": "README.md"}))
+
+
+class SlotFsMainMode(SlotFsTestCase):
+    """Slotless read-only inspection of the main checkout via --main and @main."""
+
+    def test_fs_main_and_at_main_support_read_grep_glob_diff_with_zero_slots(self):
+        needle = "MAIN_MODE_NEEDLE_75"
+        self.build_repo(
+            extra_files={
+                "README.md": "main-readme\nsecond-line\n",
+                "src/app.txt": f"alpha {needle} omega\n",
+                "tracked.txt": "before-main\n",
+            }
+        )
+        with open(os.path.join(self.harness.fixture_repo, "tracked.txt"), "w", encoding="utf-8") as handle:
+            handle.write("after-main\n")
+
+        self.assertEqual(os.listdir(os.path.join(self.harness.state_dir, "leases")) if os.path.isdir(os.path.join(self.harness.state_dir, "leases")) else [], [])
+
+        for slot_arg in ("--main", "@main"):
+            r_res = self.assert_fs_ok(self.run_fs("read", slot_arg, {"path": "README.md"}), slot_arg)
+            self.assertEqual(r_res.get("content"), "main-readme\nsecond-line\n")
+            self.assertEqual(r_res.get("sha256"), sha256_hex("main-readme\nsecond-line\n"))
+
+            g_res = self.assert_fs_ok(self.run_fs("grep", slot_arg, {"pattern": needle}), slot_arg)
+            self.assertEqual([m.get("path") for m in g_res.get("matches", [])], ["src/app.txt"])
+
+            gl_res = self.assert_fs_ok(self.run_fs("glob", slot_arg, {"pattern": "**/*.txt"}), slot_arg)
+            self.assertIn("src/app.txt", gl_res.get("paths", []))
+            self.assertIn("tracked.txt", gl_res.get("paths", []))
+
+            d_res = self.assert_fs_ok(self.run_fs("diff", slot_arg, {"paths": []}), slot_arg)
+            self.assertIn("tracked.txt", d_res.get("diff", ""))
+            self.assertIn("+after-main", d_res.get("diff", ""))
+
+    def test_fs_main_and_at_main_hard_refuse_write_and_edit_with_actionable_error(self):
+        self.build_repo(extra_files={"README.md": "original-main\n"})
+        slot_name = self.acquire_slot("main-write-guard")
+        tok = self.read_lease_token(slot_name)
+        target = os.path.join(self.harness.fixture_repo, "README.md")
+
+        for slot_arg in ("--main", "@main"):
+            for payload in (
+                {"path": "README.md", "content": "overwritten\n"},
+                {"lease_token": tok, "path": "README.md", "content": "overwritten\n"},
+            ):
+                w_res = self.run_fs("write", slot_arg, payload)
+                self.assert_fs_refused(w_res, f"write {slot_arg}")
+                err_w = (w_res.stdout + w_res.stderr).decode("utf-8", errors="replace").lower()
+                self.assertNotIn("invalid slot name", err_w)
+                self.assertNotIn("lease_token", err_w)
+
+            for payload in (
+                {"path": "README.md", "old_string": "original-main", "new_string": "pwned"},
+                {"lease_token": tok, "path": "README.md", "old_string": "original-main", "new_string": "pwned"},
+            ):
+                e_res = self.run_fs("edit", slot_arg, payload)
+                self.assert_fs_refused(e_res, f"edit {slot_arg}")
+                err_e = (e_res.stdout + e_res.stderr).decode("utf-8", errors="replace").lower()
+                self.assertNotIn("invalid slot name", err_e)
+                self.assertNotIn("lease_token", err_e)
+
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "original-main\n")
+
+    def test_fs_main_requires_engine_in_container_and_strict_canonical_projects_root(self):
+        self.build_repo(extra_files={"README.md": "root-check\n"})
+
+        # Unset DEV_CONTAINER_PROJECTS_ROOT (not engine_in_container) must be refused.
+        self.assert_fs_refused(
+            self.run_fs("read", "--main", {"path": "README.md"}, port_overrides={"DEV_CONTAINER_PROJECTS_ROOT": ""}),
+            "unset DEV_CONTAINER_PROJECTS_ROOT",
+        )
+
+        # Strict containment: repo_root == DEV_CONTAINER_PROJECTS_ROOT must be refused.
+        self.assert_fs_refused(
+            self.run_fs(
+                "read",
+                "--main",
+                {"path": "README.md"},
+                port_overrides={"DEV_CONTAINER_PROJECTS_ROOT": os.path.realpath(self.harness.fixture_repo)},
+            ),
+            "repo_root equals DEV_CONTAINER_PROJECTS_ROOT",
+        )
+
+        # Repo inside DEV_CONTAINER_HOME ($STATE) must be refused when outside DEV_CONTAINER_PROJECTS_ROOT.
+        projects_only = os.path.join(self.harness.tmp, "projects-only")
+        os.makedirs(projects_only, exist_ok=True)
+        home_repo = os.path.join(self.harness.state_dir, "rogue-repo")
+        os.makedirs(home_repo, exist_ok=True)
+        git = self.harness.real_git_bin
+        subprocess.run([git, "-C", home_repo, "init", "-q"], check=True)
+        with open(os.path.join(home_repo, "README.md"), "w", encoding="utf-8") as handle:
+            handle.write("in-state-home\n")
+        self.assert_fs_refused(
+            self.run_fs(
+                "read",
+                "--main",
+                {"path": "README.md"},
+                port_overrides={
+                    "DEV_CONTAINER_PROJECTS_ROOT": projects_only,
+                    "DEV_CONTAINER_CALLER_PWD": home_repo,
+                },
+            ),
+            "repo inside DEV_CONTAINER_HOME outside projects root",
+        )
+
+        # Symlink inside projects_only pointing outside DEV_CONTAINER_PROJECTS_ROOT must be refused.
+        outside_repo = os.path.join(self.harness.tmp, "outside-repo")
+        os.makedirs(outside_repo, exist_ok=True)
+        subprocess.run([git, "-C", outside_repo, "init", "-q"], check=True)
+        with open(os.path.join(outside_repo, "README.md"), "w", encoding="utf-8") as handle:
+            handle.write("outside\n")
+        sym_repo = os.path.join(projects_only, "linked-repo")
+        os.symlink(outside_repo, sym_repo)
+        self.assert_fs_refused(
+            self.run_fs(
+                "read",
+                "--main",
+                {"path": "README.md"},
+                port_overrides={
+                    "DEV_CONTAINER_PROJECTS_ROOT": projects_only,
+                    "DEV_CONTAINER_CALLER_PWD": sym_repo,
+                },
+            ),
+            "symlink escaping DEV_CONTAINER_PROJECTS_ROOT",
+        )
+
+    def test_fs_main_never_mutates_state_projects_on_unadopted_repo_and_handles_diff_subdir(self):
+        self.build_repo()
+        unadopted = os.path.join(self.harness.tmp, "unadopted-repo")
+        os.makedirs(unadopted, exist_ok=True)
+        git = self.harness.real_git_bin
+        subprocess.run([git, "-C", unadopted, "init", "-q"], check=True)
+        subprocess.run([git, "-C", unadopted, "config", "user.email", "demo@example.com"], check=True)
+        subprocess.run([git, "-C", unadopted, "config", "user.name", "demo"], check=True)
+        with open(os.path.join(unadopted, "README.md"), "w", encoding="utf-8") as handle:
+            handle.write("unadopted-hello\n")
+        subprocess.run([git, "-C", unadopted, "add", "README.md"], check=True)
+        subprocess.run([git, "-C", unadopted, "commit", "-q", "-m", "init"], check=True)
+        with open(os.path.join(unadopted, "README.md"), "w", encoding="utf-8") as handle:
+            handle.write("unadopted-dirty\n")
+
+        env_over = {"DEV_CONTAINER_CALLER_PWD": unadopted}
+        projects_state_dir = os.path.join(self.harness.state_dir, "projects")
+        self.assertFalse(os.path.exists(projects_state_dir))
+
+        r_res = self.assert_fs_ok(self.run_fs("read", "--main", {"path": "README.md"}, port_overrides=env_over))
+        self.assertEqual(r_res.get("content"), "unadopted-dirty\n")
+        self.assert_fs_ok(self.run_fs("grep", "--main", {"pattern": "unadopted-dirty"}, port_overrides=env_over))
+        self.assert_fs_ok(self.run_fs("glob", "--main", {"pattern": "*.md"}, port_overrides=env_over))
+        d_res = self.assert_fs_ok(self.run_fs("diff", "--main", {"paths": []}, port_overrides=env_over))
+        self.assertIn("+unadopted-dirty", d_res.get("diff", ""))
+
+        self.assertFalse(os.path.exists(os.path.join(unadopted, "project.env")))
+        self.assertFalse(os.path.exists(projects_state_dir))
+        self.assertFalse(os.path.exists(os.path.join(self.harness.state_dir, "leases")))
+        self.assertFalse(os.path.exists(os.path.join(self.harness.state_dir, "activity")))
+
+        # diff with unconfigured subdir must refuse cleanly in JSON without unbound $sid error.
+        sub_bad = self.run_fs("diff", "--main", {"subdir": "docs/repo"}, port_overrides=env_over)
+        self.assert_fs_refused(sub_bad, "diff --main unknown subdir")
+        combined_err = (sub_bad.stdout + sub_bad.stderr).decode("utf-8", errors="replace")
+        self.assertNotIn("unbound variable", combined_err.lower())
+
+        # diff with configured SLOT_REPOS_FILE subdir works cleanly without $sid.
+        sub_repo = os.path.join(unadopted, "sub", "docs")
+        os.makedirs(sub_repo, exist_ok=True)
+        subprocess.run([git, "-C", sub_repo, "init", "-q"], check=True)
+        subprocess.run([git, "-C", sub_repo, "config", "user.email", "demo@example.com"], check=True)
+        subprocess.run([git, "-C", sub_repo, "config", "user.name", "demo"], check=True)
+        with open(os.path.join(sub_repo, "guide.md"), "w", encoding="utf-8") as handle:
+            handle.write("sub-before\n")
+        subprocess.run([git, "-C", sub_repo, "add", "guide.md"], check=True)
+        subprocess.run([git, "-C", sub_repo, "commit", "-q", "-m", "sub init"], check=True)
+        with open(os.path.join(sub_repo, "guide.md"), "w", encoding="utf-8") as handle:
+            handle.write("sub-after\n")
+        repos_cfg = os.path.join(unadopted, ".devcontainer", "repos.json")
+        os.makedirs(os.path.dirname(repos_cfg), exist_ok=True)
+        with open(repos_cfg, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "repos": [{"alias": "subdocs", "path": "sub/docs", "url": "https://example.com/subdocs.git", "mode": "rw", "attach": "default"}]}, handle)
+        with open(os.path.join(unadopted, "project.env"), "w", encoding="utf-8") as handle:
+            handle.write(
+                'PROJECT=unadopted\n'
+                'DEFAULT_BRANCH=main\n'
+                'SLOT_PORTS=SSH_PORT\n'
+                'COMPOSE_FILES=docker-compose.yml\n'
+                'SLOT_REPOS_FILE=".devcontainer/repos.json"\n'
+            )
+
+        sub_ok = self.assert_fs_ok(self.run_fs("diff", "--main", {"subdir": "subdocs"}, port_overrides=env_over))
+        self.assertIn("+sub-after", sub_ok.get("diff", ""))
+
+    def test_fs_main_rejects_invalid_project_env_paths(self):
+        self.build_repo(extra_files={"README.md": "hello\n"})
+        pe_path = os.path.join(self.harness.fixture_repo, "project.env")
+        for bad_line in ("SLOT_REPOS_FILE=../outside.json", "FORGE_AUTH_FILE=../x"):
+            with self.subTest(bad_line=bad_line):
+                with open(pe_path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        "PROJECT=demo\n"
+                        "DEFAULT_BRANCH=main\n"
+                        "SLOT_PORTS=SSH_PORT\n"
+                        "COMPOSE_FILES=docker-compose.yml\n"
+                        f"{bad_line}\n"
+                    )
+                res = self.run_fs("read", "--main", {"path": "README.md"})
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn("inside the checkout", res.stderr.decode())
+
+    def test_fs_main_volume_mode_uses_isolated_ro_container_and_stub_fallback(self):
+        self.build_repo(extra_files={"README.md": "volume-mode-hello\n"})
+
+        # Test direct perl fallback under DOCKER_STUB_STATE or bind mode (0 docker runs).
+        cap_bind = os.path.join(self.harness.tmp, "cap-bind")
+        os.makedirs(cap_bind, exist_ok=True)
+        res_bind = self.assert_fs_ok(
+            self.run_fs(
+                "read",
+                "--main",
+                {"path": "README.md"},
+                capture_dir=cap_bind,
+                port_overrides={"DEV_CONTAINER_PROJECTS_MODE": "bind"},
+            )
+        )
+        self.assertEqual(res_bind.get("content"), "volume-mode-hello\n")
+        self.assertEqual(os.listdir(cap_bind), [])
+
+        # Test volume mode with DOCKER_STUB_STATE unset: must invoke isolated ro helper container.
+        vol_bin = os.path.join(self.harness.tmp, "vol-bin")
+        os.makedirs(vol_bin, exist_ok=True)
+        vol_log = os.path.join(self.harness.tmp, "vol-docker.argv")
+        docker_stub = os.path.join(vol_bin, "docker")
+        with open(docker_stub, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"""#!/usr/bin/env bash
+set -u
+if [[ "${{1:-}}" == "run" ]]; then
+  printf '%s\\n' "$@" > "{vol_log}"
+  shift
+  workdir=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -w|--workdir) workdir="$2"; shift 2 ;;
+      -v|-u|--user|-e|--network|--cap-drop|--security-opt) shift 2 ;;
+      --rm|-i|-t) shift ;;
+      -*) shift ;;
+      *) shift; break ;;
+    esac
+  done
+  cd "${{workdir:-.}}"
+  exec "$@"
+fi
+exec "{os.path.join(self.harness.stub_bin, 'docker-base')}" "$@"
+"""
+            )
+        os.chmod(docker_stub, 0o755)
+
+        res_vol = self.assert_fs_ok(
+            self.run_fs(
+                "read",
+                "--main",
+                {"path": "README.md"},
+                port_overrides={
+                    "PATH": vol_bin + os.pathsep + self.harness.stub_bin + os.pathsep + os.environ["PATH"],
+                    "DOCKER_STUB_STATE": "",
+                    "DEV_CONTAINER_PROJECTS_MODE": "volume",
+                    "DEV_CONTAINER_PROJECTS_VOLUME": "test-projects-vol",
+                },
+            )
+        )
+        self.assertEqual(res_vol.get("content"), "volume-mode-hello\n")
+        self.assertTrue(os.path.isfile(vol_log), "volume mode did not invoke docker run")
+        with open(vol_log, encoding="utf-8") as handle:
+            argv = [line.rstrip("\n") for line in handle]
+        self.assertEqual(argv[0], "run")
+        for flag in ("--rm", "-i"):
+            self.assertIn(flag, argv)
+        joined = "\n".join(argv)
+        self.assertIn("--network\nnone", joined)
+        self.assertIn("--cap-drop\nALL", joined)
+        self.assertIn("--security-opt\nno-new-privileges", joined)
+        self.assertIn(f"--user\n{os.getuid()}:{os.getgid()}", joined)
+        self.assertIn("-e\nGIT_CONFIG_COUNT=1", joined)
+        self.assertIn("-e\nGIT_CONFIG_KEY_0=safe.directory", joined)
+        self.assertIn("-e\nGIT_CONFIG_VALUE_0=*", joined)
+        self.assertIn(f"-v\ntest-projects-vol:{self.harness.tmp}:ro", joined)
+        self.assertIn(f"-w\n{os.path.realpath(self.harness.fixture_repo)}", joined)
+
+
+class SlotFsSecretExclusions(SlotFsTestCase):
+    """Secret-file exclusions across engine-paths.sh and slot-fs.pl."""
+
+    def test_devcontainer_secret_patterns_includes_live_env_file(self):
+        proj = os.path.join(self.harness.tmp, "pat-proj")
+        os.makedirs(os.path.join(proj, ".devcontainer"), exist_ok=True)
+        with open(os.path.join(proj, ".devcontainer", "forge.auth"), "w", encoding="utf-8") as handle:
+            handle.write("FORGE_APP_KEY_FILE=config/app-rsa.key\n")
+        env = dict(os.environ)
+        env["FORGE_AUTH_FILE"] = ".devcontainer/forge.auth"
+        env["LIVE_ENV_FILE"] = "config/live-secrets.json"
+        res = subprocess.run(
+            ["bash", "-c", '. lib/engine-paths.sh; devcontainer_secret_patterns "$1"', "sh", proj],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        patterns = res.stdout.decode("utf-8").splitlines()
+        for expected in (".env", "*.env", ".env.*", "*.pem", "*.key", ".devcontainer/forge.auth", "config/app-rsa.key", "config/live-secrets.json"):
+            self.assertIn(expected, patterns)
+
+    def test_secret_files_blocked_across_read_grep_glob_diff_in_slot_and_main(self):
+        needle = "SECRET_NEEDLE_ISSUE_75"
+        tracked_secrets = {
+            "app.env": f"APP_ENV={needle}_OLD\n",
+            "nested/prod.env": f"PROD_ENV={needle}_OLD\n",
+            ".env.local": f"DOT_ENV_LOCAL={needle}_OLD\n",
+            "cert.pem": f"PEM_DATA={needle}_OLD\n",
+            "keys/private.key": f"KEY_DATA={needle}_OLD\n",
+            "docker-compose.secrets.yml": f"COMPOSE_SECRET={needle}_OLD\n",
+            "deploy/prod.secrets.yml": f"DEPLOY_SECRET={needle}_OLD\n",
+            "id_rsa": f"ID_RSA={needle}_OLD\n",
+            "ssh/id_ed25519": f"ID_ED={needle}_OLD\n",
+            "auth/forge.creds": f"FORGE_APP_KEY_FILE=auth/app-signing-rsa\nTOKEN={needle}_OLD\n",
+            "auth/app-signing-rsa": f"RSA_KEY={needle}_OLD\n",
+            "config/live.vars": f"LIVE_VAR={needle}_OLD\n",
+        }
+        allowed_files = {
+            ".env.example": f"EXAMPLE_VAR={needle}\n",
+            "src/safe.txt": f"SAFE_LINE={needle}_OLD\n",
+        }
+        self.build_repo(
+            extra_files={**tracked_secrets, **allowed_files},
+            slot_copy_files="secrets/copied.txt",
+            untracked_files={
+                ".env": f"ROOT_DOTENV={needle}\n",
+                "secrets/copied.txt": f"COPIED_SECRET={needle}\n",
+                ".devcontainer/agent.env": f"DC_AGENT={needle}\n",
+            },
+            project_env_overrides={
+                "FORGE_AUTH_FILE": "auth/forge.creds",
+                "LIVE_ENV_FILE": "config/live.vars",
+            },
+        )
+        slot_name = self.acquire_slot("secret-check")
+        slot_dir = self.harness.slot_dir(slot_name)
+
+        # Ensure untracked secrets exist in both main checkout and slot checkout.
+        for target_root in (self.harness.fixture_repo, slot_dir):
+            for rel, content in (
+                (".env", f"ROOT_DOTENV={needle}\n"),
+                (".devcontainer/agent.env", f"DC_AGENT={needle}\n"),
+                ("secrets/copied.txt", f"COPIED_SECRET={needle}\n"),
+            ):
+                full = os.path.join(target_root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+            with open(os.path.join(target_root, "project.env"), "a", encoding="utf-8") as handle:
+                handle.write(f"# {needle}\n")
+            for rel in (*tracked_secrets.keys(), "src/safe.txt", ".env.example"):
+                full = os.path.join(target_root, rel)
+                with open(full, "a", encoding="utf-8") as handle:
+                    handle.write(f"MODIFIED_{needle}\n")
+
+        all_forbidden = [
+            ".env",
+            "app.env",
+            "nested/prod.env",
+            ".env.local",
+            "cert.pem",
+            "keys/private.key",
+            "docker-compose.secrets.yml",
+            "deploy/prod.secrets.yml",
+            "id_rsa",
+            "ssh/id_ed25519",
+            "project.env",
+            ".devcontainer/agent.env",
+            "secrets/copied.txt",
+            "auth/forge.creds",
+            "auth/app-signing-rsa",
+            "config/live.vars",
+        ]
+
+        for target_slot in ("--main", slot_name):
+            # read: allowed passes, every forbidden path is refused.
+            self.assert_fs_ok(self.run_fs("read", target_slot, {"path": ".env.example"}), target_slot)
+            self.assert_fs_ok(self.run_fs("read", target_slot, {"path": "src/safe.txt"}), target_slot)
+            for rel in all_forbidden:
+                self.assert_fs_refused(self.run_fs("read", target_slot, {"path": rel}), f"read {target_slot} {rel}")
+
+            # glob: allowed included, every forbidden path excluded.
+            gl_all = self.assert_fs_ok(self.run_fs("glob", target_slot, {"pattern": "**/*"}), target_slot)
+            gl_dot = self.assert_fs_ok(self.run_fs("glob", target_slot, {"pattern": ".*"}), target_slot)
+            gl_paths = set(gl_all.get("paths", [])) | set(gl_dot.get("paths", []))
+            self.assertIn(".env.example", gl_paths)
+            self.assertIn("src/safe.txt", gl_paths)
+            for rel in all_forbidden:
+                self.assertNotIn(rel, gl_paths, f"glob {target_slot} leaked {rel}")
+
+            # grep: allowed matches, every forbidden path excluded and refused when targeted.
+            gr = self.assert_fs_ok(self.run_fs("grep", target_slot, {"pattern": needle}), target_slot)
+            matched_paths = {m.get("path") for m in gr.get("matches", [])}
+            self.assertIn(".env.example", matched_paths)
+            self.assertIn("src/safe.txt", matched_paths)
+            for rel in all_forbidden:
+                self.assertNotIn(rel, matched_paths, f"grep {target_slot} leaked {rel}")
+                self.assert_fs_refused(
+                    self.run_fs("grep", target_slot, {"pattern": needle, "path": rel}),
+                    f"grep path {target_slot} {rel}",
+                )
+
+            # diff: allowed diffed, every forbidden path excluded and refused when targeted.
+            df = self.assert_fs_ok(self.run_fs("diff", target_slot, {"paths": []}), target_slot)
+            diff_text = df.get("diff", "")
+            self.assertIn("src/safe.txt", diff_text)
+            self.assertIn(".env.example", diff_text)
+            for rel in all_forbidden:
+                self.assertNotRegex(
+                    diff_text,
+                    rf"(?m)^diff --git a/{re.escape(rel)} b/{re.escape(rel)}$",
+                    f"diff {target_slot} leaked {rel}",
+                )
+            for rel in tracked_secrets:
+                self.assert_fs_refused(
+                    self.run_fs("diff", target_slot, {"paths": [rel]}),
+                    f"diff path {target_slot} {rel}",
+                )
 
 
 if __name__ == "__main__":

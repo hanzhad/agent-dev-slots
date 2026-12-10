@@ -72,7 +72,7 @@ engine_cannot_see_message() {
 # anything named like an env file or a private key. The patterns are for
 # tar --exclude and are relative to the checkout.
 devcontainer_secret_patterns() {
-  local root="$1" cred="${FORGE_AUTH_FILE:-}" key=""
+  local root="$1" cred="${FORGE_AUTH_FILE:-}" key="" live="${LIVE_ENV_FILE:-}"
   printf '%s\n' '.env' '*.env' '.env.*' '*.pem' '*.key'
   cred=${cred#./}
   [[ -z "$cred" ]] || printf '%s\n' "$cred"
@@ -86,6 +86,13 @@ devcontainer_secret_patterns() {
       *) printf '%s\n' "$key" ;;
     esac
   fi
+  live=${live#./}
+  case "$live" in
+    "") ;;
+    "$root"/*) printf '%s\n' "${live#"$root"/}" ;;
+    /*) ;;
+    *) printf '%s\n' "$live" ;;
+  esac
 }
 
 # The patterns as one line of --exclude= words, for a shell that cannot take

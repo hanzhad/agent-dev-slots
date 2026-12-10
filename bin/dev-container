@@ -122,7 +122,7 @@ BASE_PROCS=${BASE_PROCS:-"docker-init sleep sshd ps sh bash entrypoint.sh"}
 
 STATE=${DEV_CONTAINER_HOME:-$HOME/.dev-containers}
 state_error=""
-if [[ "${1:-}" != adopt && "${1:-}" != unlock && "${1:-}" != auth-unlock && "${1:-}" != status ]]; then
+if [[ "${1:-}" != adopt && "${1:-}" != unlock && "${1:-}" != auth-unlock && "${1:-}" != status && ! ( "${1:-}" == fs && ( "${3:-}" == --main || "${3:-}" == @main ) ) ]]; then
   mkdir -p "$STATE/leases" "$STATE/lease-tokens" "$STATE/keys" "$STATE/rescue" "$STATE/seen" "$STATE/delivered" "$STATE/closed" "$STATE/parked" "$STATE/env" "$STATE/ports" "$STATE/activity" "$STATE/overlays" 2>/dev/null \
     || state_error="cannot create the state directory $STATE"
   [[ -n "$state_error" ]] || chmod 700 "$STATE/lease-tokens" 2>/dev/null || true
@@ -148,7 +148,7 @@ for arg in "$@"; do
   fi
 done
 
-[[ "$verb" == adopt || "$verb" == doctor || "$verb" == unlock || "$verb" == auth-unlock || "$verb" == lease-check || "$verb" == status || "$verb" == migrate-names ]] || boot_check
+[[ "$verb" == adopt || "$verb" == doctor || "$verb" == unlock || "$verb" == auth-unlock || "$verb" == lease-check || "$verb" == status || "$verb" == migrate-names || ( "$verb" == fs && ( "${2:-}" == --main || "${2:-}" == @main ) ) ]] || boot_check
 
 projects_root=${DEV_CONTAINER_PROJECTS_ROOT:-}
 outside_root() {
@@ -230,33 +230,44 @@ if [[ "$verb" == acquire && ! -f "$repo_root/project.env" ]]; then
 fi
 export AUTO_ADOPTED
 
-if [[ -f "$repo_root/project.env" ]]; then
-  read_project_env "$repo_root"
-  apply_project_env
-  if [[ "$verb" == acquire ]]; then
-    # project.env without the compose file it names: the starter stack is
-    # written, as for a project with no project.env; anything else is named.
-    case "$(adopt_compose_plan "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES")" in
-      ok)
-        preflight_reset
-        contract_problems "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES" "$SLOT_PORT_NAMES" "${LIVE_SERVICE:-}"
-        (( ${#PF_WHAT[@]} == 0 )) || preflight_fail
-        ;;
-      starter) adopt_auto_connect "$repo_root" ;;
-      *)
-        preflight_reset
-        compose_problems "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES"
-        preflight_fail
-        ;;
-    esac
+if [[ "$verb" == fs && ( "${2:-}" == --main || "${2:-}" == @main ) ]]; then
+  if [[ -f "$repo_root/project.env" ]]; then
+    read_project_env "$repo_root"
+    apply_project_env
+    if [[ -n "${SLOT_REPOS_FILE:-}" && -z "${PE_DOCS_REPO_URL:-}" ]]; then
+      DOCS_REPO_URL=""
+    fi
+    check_project_env "$repo_root/project.env" "$DEFAULT_BRANCH" "$SLOT_PORT_NAMES" "${SLOT_MOUNT_DIRS:-}" "${SLOT_OVERLAYS:-}" "${SLOT_ENV_KEYS:-}" "${SLOT_MEMORY_LIMIT:-}" "$repo_root"
   fi
+else
+  if [[ -f "$repo_root/project.env" ]]; then
+    read_project_env "$repo_root"
+    apply_project_env
+    if [[ "$verb" == acquire ]]; then
+      # project.env without the compose file it names: the starter stack is
+      # written, as for a project with no project.env; anything else is named.
+      case "$(adopt_compose_plan "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES")" in
+        ok)
+          preflight_reset
+          contract_problems "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES" "$SLOT_PORT_NAMES" "${LIVE_SERVICE:-}"
+          (( ${#PF_WHAT[@]} == 0 )) || preflight_fail
+          ;;
+        starter) adopt_auto_connect "$repo_root" ;;
+        *)
+          preflight_reset
+          compose_problems "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES"
+          preflight_fail
+          ;;
+      esac
+    fi
+  fi
+  # The label that prefixes every slot id: the project's name where no other root
+  # has claimed it, a name made unique by the root's key where one has.
+  resolve_project_identity "$repo_root" "${PE_PROJECT:-}"
+  project_label="$repo_root/project.env"
+  [[ -f "$project_label" ]] || project_label="the environment"
+  check_project_env "$project_label" "$DEFAULT_BRANCH" "$SLOT_PORT_NAMES" "$SLOT_MOUNT_DIRS" "$SLOT_OVERLAYS" "$SLOT_ENV_KEYS" "${PE_SLOT_MEMORY_LIMIT:-}" "$repo_root"
 fi
-# The label that prefixes every slot id: the project's name where no other root
-# has claimed it, a name made unique by the root's key where one has.
-resolve_project_identity "$repo_root" "${PE_PROJECT:-}"
-project_label="$repo_root/project.env"
-[[ -f "$project_label" ]] || project_label="the environment"
-check_project_env "$project_label" "$DEFAULT_BRANCH" "$SLOT_PORT_NAMES" "$SLOT_MOUNT_DIRS" "$SLOT_OVERLAYS" "$SLOT_ENV_KEYS" "${PE_SLOT_MEMORY_LIMIT:-}" "$repo_root"
 read -r PRIMARY_PORT _ <<<"$SLOT_PORT_NAMES"
 if origin_url=$(git -C "$repo_root" remote get-url origin 2>/dev/null); then
   gh_repo=$(repo_github_slug "$origin_url")

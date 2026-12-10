@@ -30,7 +30,7 @@ sub fail {
     exit 1;
 }
 
-my ($op, $compose_dir_raw, $slot_copy_raw, $ro_prefixes_raw, $slot_repos_file_raw) = @ARGV;
+my ($op, $compose_dir_raw, $slot_copy_raw, $ro_prefixes_raw, $slot_repos_file_raw, $forge_auth_raw, $forge_key_raw, $live_env_raw) = @ARGV;
 $RAW_ERRORS_TO_STDERR = 1 if defined $op && $op eq 'get_raw';
 fail("missing operation") if !defined $op || $op eq '';
 
@@ -48,6 +48,16 @@ if (defined $slot_copy_raw && $slot_copy_raw =~ /\S/) {
         $entry =~ s{/+$}{};
         push @copy_files, $entry if $entry ne '';
     }
+}
+
+my @secret_files;
+for my $raw_secret ($forge_auth_raw, $forge_key_raw, $live_env_raw) {
+    next if !defined $raw_secret || $raw_secret eq '';
+    my $entry = $raw_secret;
+    $entry =~ s{^\./+}{};
+    $entry =~ s{^/+}{};
+    $entry =~ s{/+$}{};
+    push @secret_files, $entry if $entry ne '';
 }
 
 my @ro_prefixes;
@@ -79,9 +89,10 @@ sub is_blocked_dir_rel {
     my ($rel, $name, $ws_rel) = @_;
     $ws_rel = $rel if !defined $ws_rel;
     return 1 if $name eq '.git';
-    return 1 if $name =~ /^\.env(?:\..+)?$/;
+    return 1 if $name =~ /^\.env(?:\..+)?$/ || $name =~ /\.env$/;
+    return 1 if $name =~ /\.(?:pem|key|secrets\.yml)$/ || $name =~ /^id_/;
     return 1 if $ws_rel eq $compose_dir || index($ws_rel, "$compose_dir/") == 0;
-    for my $c (@copy_files) {
+    for my $c (@copy_files, @secret_files) {
         return 1 if $ws_rel eq $c || index($ws_rel, "$c/") == 0;
     }
     return 0;
@@ -92,7 +103,7 @@ sub is_blocked_rel {
     $ws_rel = $rel if !defined $ws_rel;
     return 1 if $ws_rel eq 'project.env';
     return 1 if $ws_rel eq $compose_dir || index($ws_rel, "$compose_dir/") == 0;
-    for my $c (@copy_files) {
+    for my $c (@copy_files, @secret_files) {
         return 1 if $ws_rel eq $c || index($ws_rel, "$c/") == 0;
     }
     my $last_idx = $#$segs;
@@ -103,6 +114,8 @@ sub is_blocked_rel {
             next if $i == $last_idx && $s eq '.env.example';
             return 1;
         }
+        next if $i == $last_idx && $s eq 'project.env' && $ws_rel ne 'project.env';
+        return 1 if $s =~ /\.env$/ || $s =~ /\.(?:pem|key|secrets\.yml)$/ || $s =~ /^id_/;
     }
     return 0;
 }

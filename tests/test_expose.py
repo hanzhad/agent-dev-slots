@@ -7,6 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -654,6 +655,116 @@ PATH="{self.remote_bin}:$ORIG_ENGINE_PATH" DEV_CONTAINER_PROJECTS_ROOT="{remote_
         time.sleep(1.0)
         self.assertIsNone(proc.poll(), "expose-hold exited prematurely while stdin was open")
         self.assertTrue(can_connect(), "bridge_port stopped accepting connections after 1s")
+
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        err = proc.stderr.read()
+        self.assertEqual(rc, 0, err.decode())
+
+    def test_expose_hold_streams_small_payload_immediately_without_closing_connection(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        acq = self.harness.run("acquire", "--for", "echo-relay", "--as", "Agent [er]")
+        self.assertEqual(acq.returncode, 0, acq.stderr.decode())
+        name = self.harness.acquired_slot_name(acq)
+
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(4)
+        echo_port = echo_srv.getsockname()[1]
+        echo_stop = threading.Event()
+
+        def serve_echo():
+            echo_srv.settimeout(0.2)
+            while not echo_stop.is_set():
+                try:
+                    conn, _ = echo_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    while not echo_stop.is_set():
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        conn.sendall(data)
+
+        echo_thread = threading.Thread(target=serve_echo, daemon=True)
+        echo_thread.start()
+        self.addCleanup(lambda: (echo_stop.set(), echo_srv.close()))
+
+        orig_docker = shutil.which("docker", path=self.harness._env(None)["PATH"])
+        stub_bin = os.path.join(self.harness.tmp, "echo-stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        docker_stub = (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"exec\" ] && [ \"$2\" = \"-i\" ] && [ \"$3\" = \"fake-helper-cid\" ]; then\n"
+            "  shift 3\n"
+            "  exec \"$@\"\n"
+            "fi\n"
+            "case \"$*\" in\n"
+            "  *\"dev-container.expose-sid=\"*) echo fake-helper-cid; exit 0 ;;\n"
+            "  *\"{{.Config.Image}}\"*) echo alpine:latest; exit 0 ;;\n"
+            "  *\"fake-helper-cid\"*) exit 0 ;;\n"
+            "esac\n"
+            f'exec "{orig_docker}" "$@"\n'
+        )
+        self._write_exe(os.path.join(stub_bin, "docker"), docker_stub)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            bridge_port = probe_sock.getsockname()[1]
+
+        env = self.harness._env(None)
+        env["PATH"] = stub_bin + os.pathsep + env["PATH"]
+        proc = subprocess.Popen(
+            [self.harness.script, "expose-hold", name, str(echo_port), "--bridge-port", str(bridge_port)],
+            cwd=self.harness.fixture_repo,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe and not pipe.closed:
+                    pipe.close()
+
+        self.addCleanup(cleanup_proc)
+
+        def can_connect():
+            if proc.poll() is not None:
+                raise AssertionError(f"expose-hold exited early ({proc.returncode}): {proc.stderr.read().decode()}")
+            try:
+                with socket.create_connection(("127.0.0.1", bridge_port), timeout=0.5):
+                    return True
+            except OSError:
+                return False
+
+        wait_until(can_connect, timeout=10.0, interval=0.05, message="expose-hold never opened bridge_port")
+
+        with socket.create_connection(("127.0.0.1", bridge_port), timeout=3.0) as client:
+            client.settimeout(3.0)
+            client.sendall(b"0123456789")
+            received = b""
+            while len(received) < 10:
+                chunk = client.recv(10 - len(received))
+                self.assertTrue(chunk, "bridge closed before returning echoed payload")
+                received += chunk
+            self.assertEqual(received, b"0123456789")
+
+            client.sendall(b"hello")
+            received2 = b""
+            while len(received2) < 5:
+                chunk = client.recv(5 - len(received2))
+                self.assertTrue(chunk, "bridge closed before returning second payload")
+                received2 += chunk
+            self.assertEqual(received2, b"hello")
 
         proc.stdin.close()
         rc = proc.wait(timeout=10)

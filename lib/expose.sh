@@ -310,7 +310,9 @@ def handle_client(conn):
                 "    else:\n"
                 "      d=s.recv(65536)\n"
                 "      if not d: raise SystemExit(0)\n"
-                "      os.write(1,d)\n"
+                "      while d:\n"
+                "        n=os.write(1,d)\n"
+                "        d=d[n:]\n"
             ),
             target_host,
             str(target_port),
@@ -318,25 +320,48 @@ def handle_client(conn):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        bufsize=0,
     )
-    def pump(src_read, dst_write):
+    in_fd = proc.stdin.fileno()
+    out_fd = proc.stdout.fileno()
+    def write_all_fd(fd, data):
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    def sock_to_proc():
         try:
             while True:
-                data = src_read(65536)
+                data = conn.recv(65536)
                 if not data:
                     break
-                dst_write(data)
+                write_all_fd(in_fd, data)
         except OSError:
             pass
-    t1 = threading.Thread(target=pump, args=(conn.recv, proc.stdin.write), daemon=True)
-    t2 = threading.Thread(target=pump, args=(proc.stdout.read, conn.sendall), daemon=True)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    def proc_to_sock():
+        try:
+            while True:
+                data = os.read(out_fd, 65536)
+                if not data:
+                    break
+                conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    t1 = threading.Thread(target=sock_to_proc, daemon=True)
+    t2 = threading.Thread(target=proc_to_sock, daemon=True)
     t1.start()
     t2.start()
     t1.join()
-    try:
-        proc.stdin.close()
-    except OSError:
-        pass
     t2.join()
     try:
         conn.close()

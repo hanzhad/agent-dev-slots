@@ -497,6 +497,30 @@ class ThinCommand(FakeSshCase):
                 self.assertEqual(os.listdir(tmpdir), [])
                 self.assertEqual(self.forbidden_calls(), [])
 
+    def test_ssh_config_flag_uses_home_ssh_config_or_override(self):
+        self.thin("list")
+        self.assertNotIn("-F", self.ssh_call())
+
+        ssh_dir = os.path.join(self.home, ".ssh")
+        os.makedirs(ssh_dir, exist_ok=True)
+        home_cfg = os.path.join(ssh_dir, "config")
+        with open(home_cfg, "w", encoding="utf-8") as handle:
+            handle.write("Host dev-engine\n  HostName 127.0.0.1\n")
+        os.remove(self.ssh_log)
+        self.thin("list")
+        call = self.ssh_call()
+        idx = call.index("-F")
+        self.assertEqual(call[idx + 1], home_cfg)
+
+        override_cfg = os.path.join(self.tmp, "custom-ssh.conf")
+        with open(override_cfg, "w", encoding="utf-8") as handle:
+            handle.write("Host dev-engine\n  HostName 127.0.0.1\n")
+        os.remove(self.ssh_log)
+        self.thin("list", DEV_CONTAINER_SSH_CONFIG=override_cfg)
+        call2 = self.ssh_call()
+        idx2 = call2.index("-F")
+        self.assertEqual(call2[idx2 + 1], override_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

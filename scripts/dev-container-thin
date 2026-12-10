@@ -5,6 +5,20 @@ set -eu
 
 ssh_target=${DEV_CONTAINER_SSH_TARGET:-dev-engine}
 
+# OpenSSH reads ~/.ssh/config from getpwuid(), ignoring $HOME; pass -F when $HOME/.ssh/config or DEV_CONTAINER_SSH_CONFIG is set.
+ssh_config=${DEV_CONTAINER_SSH_CONFIG:-}
+if [ -z "$ssh_config" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.ssh/config" ]; then
+  ssh_config=$HOME/.ssh/config
+fi
+
+ssh_exec() {
+  if [ -n "$ssh_config" ]; then
+    ssh -F "$ssh_config" "$@"
+  else
+    ssh "$@"
+  fi
+}
+
 # The command that runs this (scripts/dev-container-global) names itself, so usage
 # and next steps say `dev-container`, not this script's path.
 if [ -n "${DEV_CONTAINER_CALLER:-}" ]; then
@@ -150,9 +164,9 @@ build_remote_cmd() {
 run_ssh_checked() {
   rsc_rc=0
   if [ -n "$tty_flag" ]; then
-    ssh "$tty_flag" "$ssh_target" "$1" || rsc_rc=$?
+    ssh_exec "$tty_flag" "$ssh_target" "$1" || rsc_rc=$?
   else
-    ssh "$ssh_target" "$1" || rsc_rc=$?
+    ssh_exec "$ssh_target" "$1" || rsc_rc=$?
   fi
   if [ "$rsc_rc" -eq 255 ]; then
     echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255). Check that the engine container is running and SSH config for '$ssh_target' is valid." >&2
@@ -168,7 +182,7 @@ if [ "${1:-}" = "status" ]; then
   done
   status_cmd=$(build_remote_cmd "$@")
   status_rc=0
-  ssh -T "$ssh_target" "$status_cmd" || status_rc=$?
+  ssh_exec -T "$ssh_target" "$status_cmd" || status_rc=$?
   if [ "$status_rc" -eq 255 ]; then
     if [ "$is_json" = "1" ]; then
       printf '{"version":1,"engine":"unreachable","status":"unreachable","slots":[],"cleaners":{},"archives":[]}\n'
@@ -256,7 +270,7 @@ if [ "${1:-}" = "sync-project" ]; then
       find . -mindepth 1 \( -name '.env' -o -name '*.pem' -o -name '*.key' -o -name '.dev-container-adopted' \) -prune \
         -o \( -name '.env.*' ! -name '.env.example' ! -name '.env.test' \) -prune \
         -o \( -type f -o -type l \) -print | tar -cf - -T -
-    ) | ssh -T "$ssh_target" "$sync_cmd" || sync_rc=$?
+    ) | ssh_exec -T "$ssh_target" "$sync_cmd" || sync_rc=$?
     if [ "$sync_rc" -eq 255 ]; then
       echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255)." >&2
       exit 1
@@ -296,7 +310,7 @@ if [ "${1:-}" = "get" ]; then
       rm -f "$get_tmp"
       get_cmd=$(build_remote_cmd get "$get_slot" --stdout "$get_src" "$@")
       get_rc=0
-      ssh -T "$ssh_target" "$get_cmd" >"$get_tmp" || get_rc=$?
+      ssh_exec -T "$ssh_target" "$get_cmd" >"$get_tmp" || get_rc=$?
       if [ "$get_rc" -ne 0 ]; then
         rm -f "$get_tmp"
         if [ "$get_rc" -eq 255 ]; then
@@ -323,7 +337,7 @@ if [ "${1:-}" = "expose" ]; then
     shift
     plan_cmd=$(build_remote_cmd expose-plan "$@")
     exp_rc=0
-    exp_plan=$(ssh -T "$ssh_target" "$plan_cmd") || exp_rc=$?
+    exp_plan=$(ssh_exec -T "$ssh_target" "$plan_cmd") || exp_rc=$?
     if [ "$exp_rc" -ne 0 ]; then
       if [ "$exp_rc" -eq 255 ]; then
         echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255)." >&2
@@ -355,7 +369,7 @@ EOF_PLAN
     for exp_hp in $exp_ports; do
       printf 'EXPOSED http://localhost:%s -> %s:%s\n' "$exp_hp" "$exp_th" "$exp_tp" >&2
       exp_ssh_rc=0
-      ssh -T \
+      ssh_exec -T \
         -o ExitOnForwardFailure=yes \
         -o ServerAliveInterval=15 \
         -L "127.0.0.1:${exp_hp}:127.0.0.1:${exp_bp}" \

@@ -521,6 +521,37 @@ class ThinCommand(FakeSshCase):
         idx2 = call2.index("-F")
         self.assertEqual(call2[idx2 + 1], override_cfg)
 
+    def test_lifeline_commands_exec_ssh_without_leaving_shell_parent(self):
+        pid_file = os.path.join(self.tmp, "ssh.pid")
+        self._stub(
+            "ssh",
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$$" > "{pid_file}"\n'
+            "exit 0\n",
+        )
+        for args in (
+            ("acquire", "--for", "holder"),
+            ("resume", "slot-1"),
+            ("up",),
+        ):
+            with self.subTest(args=args):
+                if os.path.exists(pid_file):
+                    os.remove(pid_file)
+                proc = subprocess.Popen(
+                    ["/bin/sh", THIN, *args],
+                    cwd=self.cwd,
+                    env=self.env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                _, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr)
+                with open(pid_file, encoding="utf-8") as handle:
+                    ssh_pid = int(handle.read().strip())
+                self.assertEqual(ssh_pid, proc.pid, f"thin did not exec ssh for {args}")
+
 
 if __name__ == "__main__":
     unittest.main()

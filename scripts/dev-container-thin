@@ -410,4 +410,16 @@ if [ "${1:-}" = "put" ] && [ "${3:-}" != "--stdin" ] && [ "${3:-}" != "--stdin-t
 fi
 
 remote_cmd=$(build_remote_cmd "$@")
+if [ "$lifeline" = "1" ]; then
+  if [ -n "$tty_flag" ]; then
+    set -- "$tty_flag" "$ssh_target" "$remote_cmd"
+  else
+    set -- "$ssh_target" "$remote_cmd"
+  fi
+  if [ -n "$ssh_config" ]; then
+    exec ssh -F "$ssh_config" "$@"
+  else
+    exec ssh "$@"
+  fi
+fi
 run_ssh_checked "$remote_cmd"

@@ -1194,10 +1194,33 @@ class SlotFsMainMode(SlotFsTestCase):
         with open(repos_cfg, "w", encoding="utf-8") as handle:
             json.dump({"version": 1, "repos": [{"alias": "subdocs", "path": "sub/docs", "url": "https://example.com/subdocs.git", "mode": "rw", "attach": "default"}]}, handle)
         with open(os.path.join(unadopted, "project.env"), "w", encoding="utf-8") as handle:
-            handle.write('SLOT_REPOS_FILE=".devcontainer/repos.json"\n')
+            handle.write(
+                'PROJECT=unadopted\n'
+                'DEFAULT_BRANCH=main\n'
+                'SLOT_PORTS=SSH_PORT\n'
+                'COMPOSE_FILES=docker-compose.yml\n'
+                'SLOT_REPOS_FILE=".devcontainer/repos.json"\n'
+            )
 
         sub_ok = self.assert_fs_ok(self.run_fs("diff", "--main", {"subdir": "subdocs"}, port_overrides=env_over))
         self.assertIn("+sub-after", sub_ok.get("diff", ""))
+
+    def test_fs_main_rejects_invalid_project_env_paths(self):
+        self.build_repo(extra_files={"README.md": "hello\n"})
+        pe_path = os.path.join(self.harness.fixture_repo, "project.env")
+        for bad_line in ("SLOT_REPOS_FILE=../outside.json", "FORGE_AUTH_FILE=../x"):
+            with self.subTest(bad_line=bad_line):
+                with open(pe_path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        "PROJECT=demo\n"
+                        "DEFAULT_BRANCH=main\n"
+                        "SLOT_PORTS=SSH_PORT\n"
+                        "COMPOSE_FILES=docker-compose.yml\n"
+                        f"{bad_line}\n"
+                    )
+                res = self.run_fs("read", "--main", {"path": "README.md"})
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn("inside the checkout", res.stderr.decode())
 
     def test_fs_main_volume_mode_uses_isolated_ro_container_and_stub_fallback(self):
         self.build_repo(extra_files={"README.md": "volume-mode-hello\n"})

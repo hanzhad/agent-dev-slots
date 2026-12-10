@@ -232,27 +232,12 @@ export AUTO_ADOPTED
 
 if [[ "$verb" == fs && ( "${2:-}" == --main || "${2:-}" == @main ) ]]; then
   if [[ -f "$repo_root/project.env" ]]; then
-    _pe_has_docs_url=0
-    while IFS= read -r _pe_line || [[ -n "$_pe_line" ]]; do
-      _pe_line=${_pe_line%$'\r'}
-      [[ "$_pe_line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-      [[ "$_pe_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-      _pe_key=${BASH_REMATCH[1]} _pe_val=${BASH_REMATCH[2]}
-      _pe_q=${_pe_val:0:1}
-      if [[ ${#_pe_val} -ge 2 && ( "$_pe_q" == '"' || "$_pe_q" == "'" ) && "${_pe_val: -1}" == "$_pe_q" ]]; then
-        _pe_val=${_pe_val:1:${#_pe_val}-2}
-      fi
-      case "$_pe_key" in
-        DOCS_REPO_URL)
-          _pe_has_docs_url=1
-          DOCS_REPO_URL="$_pe_val" ;;
-        SLOT_REPOS_FILE|COMPOSE_DIR|SLOT_COPY_FILES|FORGE_AUTH_FILE|LIVE_ENV_FILE|DOCS_PIN_FILE)
-          printf -v "$_pe_key" %s "$_pe_val" ;;
-      esac
-    done <"$repo_root/project.env"
-    if [[ -n "${SLOT_REPOS_FILE:-}" && $_pe_has_docs_url -eq 0 ]]; then
+    read_project_env "$repo_root"
+    apply_project_env
+    if [[ -n "${SLOT_REPOS_FILE:-}" && -z "${PE_DOCS_REPO_URL:-}" ]]; then
       DOCS_REPO_URL=""
     fi
+    check_project_env "$repo_root/project.env" "$DEFAULT_BRANCH" "$SLOT_PORT_NAMES" "${SLOT_MOUNT_DIRS:-}" "${SLOT_OVERLAYS:-}" "${SLOT_ENV_KEYS:-}" "${SLOT_MEMORY_LIMIT:-}" "$repo_root"
   fi
 else
   if [[ -f "$repo_root/project.env" ]]; then

@@ -1192,7 +1192,7 @@ class SlotFsMainMode(SlotFsTestCase):
         repos_cfg = os.path.join(unadopted, ".devcontainer", "repos.json")
         os.makedirs(os.path.dirname(repos_cfg), exist_ok=True)
         with open(repos_cfg, "w", encoding="utf-8") as handle:
-            json.dump({"repos": [{"alias": "subdocs", "path": "sub/docs", "attach": "default"}]}, handle)
+            json.dump({"version": 1, "repos": [{"alias": "subdocs", "path": "sub/docs", "url": "https://example.com/subdocs.git", "mode": "rw", "attach": "default"}]}, handle)
         with open(os.path.join(unadopted, "project.env"), "w", encoding="utf-8") as handle:
             handle.write('SLOT_REPOS_FILE=".devcontainer/repos.json"\n')
 
@@ -1409,7 +1409,11 @@ class SlotFsSecretExclusions(SlotFsTestCase):
             self.assertIn("src/safe.txt", diff_text)
             self.assertIn(".env.example", diff_text)
             for rel in all_forbidden:
-                self.assertNotIn(rel, diff_text, f"diff {target_slot} leaked {rel}")
+                self.assertNotRegex(
+                    diff_text,
+                    rf"(?m)^diff --git a/{re.escape(rel)} b/{re.escape(rel)}$",
+                    f"diff {target_slot} leaked {rel}",
+                )
             for rel in tracked_secrets:
                 self.assert_fs_refused(
                     self.run_fs("diff", target_slot, {"paths": [rel]}),

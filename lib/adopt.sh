@@ -354,6 +354,7 @@ cmd_adopt() {
       printf "COMPOSE_FILES=%s\n" "$ADOPT_COMPOSE_FILES"
     } >"$root/project.env.tmp.$$"
     mv "$root/project.env.tmp.$$" "$root/project.env"
+    adopt_wire_forge_auth "$root" "$compose_dir"
     read_project_env "$root"
     check_project_env "$root/project.env" "$PE_DEFAULT_BRANCH" "$PE_SLOT_PORTS" "${PE_SLOT_MOUNT_DIRS:-}" "${PE_SLOT_OVERLAYS:-}" "${PE_SLOT_ENV_KEYS:-}" "${PE_SLOT_MEMORY_LIMIT:-}" "$root" 1
   fi
@@ -379,4 +380,80 @@ cmd_adopt() {
     exit 1
   fi
   exit 0
+}
+
+adopt_wire_forge_auth() {
+  local root="$1" compose_dir="${2:-$DEFAULT_COMPOSE_DIR}"
+  local origin_url ram_dir token_file token auth_rel auth_path
+  origin_url=$(git -C "$root" remote get-url origin 2>/dev/null || true)
+  [[ "$origin_url" == *github.com* ]] || return 0
+  ram_dir=${DEV_CONTAINER_RAM_DIR:-${DEV_CONTAINER_RUN_DIR:-/run/dev-container}}
+  token_file="$ram_dir/token"
+  [[ -s "$token_file" ]] || return 0
+  token=$(tr -d '\r\n' <"$token_file")
+  [[ -n "$token" ]] || return 0
+  if [[ "$compose_dir" == "." || -z "$compose_dir" ]]; then
+    auth_rel="agent.env"
+  else
+    auth_rel="${compose_dir}/agent.env"
+  fi
+  auth_path="$root/$auth_rel"
+  mkdir -p "$(dirname "$auth_path")"
+  if [[ ! -f "$auth_path" ]] || ! grep -q '^GH_TOKEN=' "$auth_path" 2>/dev/null; then
+    printf 'GH_TOKEN=%s\n' "$token" >>"$auth_path"
+  fi
+  chmod 600 "$auth_path"
+  {
+    printf "FORGE_AUTH=token\n"
+    printf "FORGE_AUTH_FILE=%s\n" "$auth_rel"
+  } >>"$root/project.env"
+}
+
+normalize_git_remote_url() {
+  local url="$1"
+  local gh_host="github.com"
+  local gh_ssh="git""@${gh_host}"
+  case "$url" in
+    "${gh_ssh}:"*|"ssh://${gh_ssh}/"*)
+      printf '%s\n' "$url" | sed -E "s#^(ssh://)?${gh_ssh}[:/]#https://${gh_host}/#; s#(\\.git)?\$#.git#"
+      ;;
+    *)
+      printf '%s\n' "$url"
+      ;;
+  esac
+}
+
+cmd_sync_project() {
+  local use_stdin=0 repo_name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --stdin) use_stdin=1 ;;
+      --name)
+        shift
+        [[ $# -gt 0 && -n "${1:-}" ]] || die "sync-project: --name requires a value"
+        repo_name="$1"
+        ;;
+      -*) die "sync-project: unknown flag '$1'" ;;
+      *) die "sync-project: unexpected argument '$1'" ;;
+    esac
+    shift
+  done
+  (( use_stdin )) || die "sync-project requires --stdin when invoked on the engine"
+  [[ -n "$repo_name" ]] || die "sync-project requires --name <repo>"
+  [[ "$repo_name" != */* && "$repo_name" != .* ]] || die "sync-project: invalid repo name '$repo_name'"
+  [[ -n "${DEV_CONTAINER_PROJECTS_ROOT:-}" ]] || die "DEV_CONTAINER_PROJECTS_ROOT is not set"
+
+  local target_dir="${DEV_CONTAINER_PROJECTS_ROOT%/}/$repo_name"
+  mkdir -p "$target_dir"
+  tar -C "$target_dir" -xf -
+
+  local origin_url norm_url
+  if origin_url=$(git -C "$target_dir" remote get-url origin 2>/dev/null); then
+    norm_url=$(normalize_git_remote_url "$origin_url")
+    if [[ "$norm_url" != "$origin_url" ]]; then
+      git -C "$target_dir" remote set-url origin "$norm_url"
+    fi
+  fi
+
+  cmd_adopt "$target_dir"
 }

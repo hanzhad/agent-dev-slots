@@ -120,7 +120,7 @@ class TestSyncProjectClient(FakeSshCase):
             self.assertIn("BASH_ENV=/dev/null", handle.read().splitlines())
 
         with tarfile.open(tar_out, "r:*") as tf:
-            names = {m.name.lstrip("./") for m in tf.getmembers()}
+            names = {m.name.removeprefix("./") for m in tf.getmembers()}
         self.assertIn("README.md", names)
         self.assertIn(".env.example", names)
         self.assertIn(".env.test", names)

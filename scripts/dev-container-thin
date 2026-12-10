@@ -1,10 +1,9 @@
 #!/bin/sh
-# Runs the engine's dev-container, which lives in a container, with these arguments.
-# Needs docker and sh, nothing else. If the container is not running, says how to start it.
+# Runs the engine's dev-container over unified SSH targeting DEV_CONTAINER_SSH_TARGET.
+# Needs ssh and sh, nothing else.
 set -eu
 
-name=${DEV_CONTAINER_ENGINE_NAME:-dev-container}
-exec_user=$(id -u)
+ssh_target=${DEV_CONTAINER_SSH_TARGET:-dev-engine}
 
 # The command that runs this (scripts/dev-container-global) names itself, so usage
 # and next steps say `dev-container`, not this script's path.
@@ -18,45 +17,50 @@ else
   esac
 fi
 
-status=$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null) || status=missing
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 
-if [ "${1:-}" = "status" ]; then
-  is_json=0
-  for arg in "$@"; do
-    if [ "$arg" = "--json" ]; then is_json=1; fi
+here=$(pwd -P)
+client_rel_path() {
+  crp_here=$1
+  crp_probe=$crp_here
+  while :; do
+    if [ -e "$crp_probe/.git" ] || [ -f "$crp_probe/project.env" ]; then
+      crp_repo=$(basename "$crp_probe")
+      crp_sub=${crp_here#"$crp_probe"}
+      printf '%s%s\n' "$crp_repo" "$crp_sub"
+      return 0
+    fi
+    [ "$crp_probe" != / ] || break
+    crp_probe=$(dirname "$crp_probe")
   done
-  case $status in
-    running) ;;
-    missing)
-      if [ "$is_json" = "1" ]; then
-        printf '{"version":1,"engine":"not installed","status":"not installed","slots":[],"cleaners":{},"archives":[]}\n'
-      else
-        echo "engine: not installed"
-      fi
-      exit 0 ;;
-    *)
-      if [ "$is_json" = "1" ]; then
-        printf '{"version":1,"engine":"not running","status":"not running","slots":[],"cleaners":{},"archives":[]}\n'
-      else
-        echo "engine: not running ($status)"
-      fi
-      exit 0 ;;
+  case "$crp_here" in
+    */client-mirrors/*) printf '%s\n' "${crp_here##*/client-mirrors/}"; return 0 ;;
   esac
-fi
+  if [ -n "${DEV_CONTAINER_PROJECTS_ROOT:-}" ]; then
+    crp_root=${DEV_CONTAINER_PROJECTS_ROOT%/}
+    case "$crp_here/" in
+      "$crp_root"/*)
+        crp_rel=${crp_here#"$crp_root"/}
+        printf '%s\n' "${crp_rel%/}"
+        return 0
+        ;;
+    esac
+  fi
+  case "$crp_here" in
+    */projects/*) printf '%s\n' "${crp_here##*/projects/}" ;;
+    */Projects/*) printf '%s\n' "${crp_here##*/Projects/}" ;;
+    *) basename "$crp_here" ;;
+  esac
+}
 
-case $status in
-  running) ;;
-  missing)
-    echo "$caller: there is no engine container named '$name'. Install it once with:" >&2
-    echo "    scripts/engine install --projects-root <the directory that holds your checkouts>" >&2
-    exit 1 ;;
-  paused)
-    echo "$caller: the engine container '$name' is paused. Resume it with: docker unpause $name" >&2
-    exit 1 ;;
-  *)
-    echo "$caller: the engine container '$name' is $status. Start it with: docker start $name" >&2
-    exit 1 ;;
-esac
+rel_cwd=$(client_rel_path "$here")
+if [ -n "$rel_cwd" ]; then
+  remote_pwd_assign="DEV_CONTAINER_CALLER_PWD=\"\$DEV_CONTAINER_PROJECTS_ROOT\"/$(sh_quote "$rel_cwd")"
+else
+  remote_pwd_assign="DEV_CONTAINER_CALLER_PWD=\"\$DEV_CONTAINER_PROJECTS_ROOT\""
+fi
 
 lifeline=0
 case ${1:-} in
@@ -75,13 +79,36 @@ case ${1:-} in
     ;;
 esac
 
-tty=
-if [ "$lifeline" = "0" ] && [ "${1:-}" != "fs" ] && [ "${1:-}" != "get" ] && [ "${1:-}" != "expose" ] && [ -t 0 ]; then tty=-t; fi
+streaming=0
+case ${1:-} in
+  fs | put | get | expose | expose-plan | expose-hold | sync-project) streaming=1 ;;
+esac
+
+tty_flag=
+if [ "$lifeline" = "1" ] || [ "$streaming" = "1" ]; then
+  tty_flag=-T
+elif [ -t 0 ]; then
+  tty_flag=-t
+fi
+
 # What the global command found out for `doctor`, passed by name only when it set it.
-cli_env=
-if [ -n "${DEV_CONTAINER_CLI_STATE+set}" ]; then cli_env="$cli_env -e DEV_CONTAINER_CLI_STATE"; fi
-if [ -n "${DEV_CONTAINER_CLI_CLONE+set}" ]; then cli_env="$cli_env -e DEV_CONTAINER_CLI_CLONE"; fi
-if [ -n "${DEV_CONTAINER_CLI_FOUND+set}" ]; then cli_env="$cli_env -e DEV_CONTAINER_CLI_FOUND"; fi
+env_assigns="$remote_pwd_assign DEV_CONTAINER_CALLER=$(sh_quote "$caller")"
+if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
+  env_assigns="$env_assigns CLAUDE_CODE_HOST_SESSION_ID=$(sh_quote "$CLAUDE_CODE_HOST_SESSION_ID")"
+fi
+if [ -n "${DEV_CONTAINER_CLI_STATE+set}" ]; then
+  env_assigns="$env_assigns DEV_CONTAINER_CLI_STATE=$(sh_quote "$DEV_CONTAINER_CLI_STATE")"
+fi
+if [ -n "${DEV_CONTAINER_CLI_CLONE+set}" ]; then
+  env_assigns="$env_assigns DEV_CONTAINER_CLI_CLONE=$(sh_quote "$DEV_CONTAINER_CLI_CLONE")"
+fi
+if [ -n "${DEV_CONTAINER_CLI_FOUND+set}" ]; then
+  env_assigns="$env_assigns DEV_CONTAINER_CLI_FOUND=$(sh_quote "$DEV_CONTAINER_CLI_FOUND")"
+fi
+if [ "$streaming" = "1" ]; then
+  env_assigns="$env_assigns BASH_ENV=/dev/null"
+fi
+
 if [ "$lifeline" = "1" ]; then
   ll_tmp=${TMPDIR:-/tmp}
   case $ll_tmp in
@@ -109,9 +136,136 @@ if [ "$lifeline" = "1" ]; then
   exec 0<>"$ll_fifo"
   rm -f "$ll_fifo"
   rmdir "$ll_dir"
-  cli_env="$cli_env -e DEV_CONTAINER_CALLER_LIFELINE=stdin"
+  env_assigns="$env_assigns DEV_CONTAINER_CALLER_LIFELINE=stdin"
 fi
-here=$(pwd -P)
+
+build_remote_cmd() {
+  brc_args=
+  for brc_a in "$@"; do
+    brc_args="$brc_args $(sh_quote "$brc_a")"
+  done
+  printf '%s exec dev-container%s\n' "$env_assigns" "$brc_args"
+}
+
+run_ssh_checked() {
+  rsc_rc=0
+  if [ -n "$tty_flag" ]; then
+    ssh "$tty_flag" "$ssh_target" "$1" || rsc_rc=$?
+  else
+    ssh "$ssh_target" "$1" || rsc_rc=$?
+  fi
+  if [ "$rsc_rc" -eq 255 ]; then
+    echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255). Check that the engine container is running and SSH config for '$ssh_target' is valid." >&2
+    return 1
+  fi
+  return "$rsc_rc"
+}
+
+if [ "${1:-}" = "status" ]; then
+  is_json=0
+  for arg in "$@"; do
+    if [ "$arg" = "--json" ]; then is_json=1; fi
+  done
+  status_cmd=$(build_remote_cmd "$@")
+  status_rc=0
+  ssh -T "$ssh_target" "$status_cmd" || status_rc=$?
+  if [ "$status_rc" -eq 255 ]; then
+    if [ "$is_json" = "1" ]; then
+      printf '{"version":1,"engine":"unreachable","status":"unreachable","slots":[],"cleaners":{},"archives":[]}\n'
+    else
+      echo "engine: unreachable (ssh target '$ssh_target' did not respond)"
+    fi
+    exit 0
+  fi
+  exit "$status_rc"
+fi
+
+if [ "${1:-}" = "sync-project" ]; then
+  sync_help=0
+  for sync_arg in "$@"; do
+    [ "$sync_arg" = "--help" ] && sync_help=1
+  done
+  if [ "$sync_help" = "0" ]; then
+    shift
+    sync_dir=
+    sync_name=
+    sync_autocommit=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name)
+          shift
+          [ $# -gt 0 ] && [ -n "${1:-}" ] || { echo "$caller sync-project: --name requires a value" >&2; exit 1; }
+          sync_name=$1
+          ;;
+        --autocommit)
+          sync_autocommit=1
+          ;;
+        -*)
+          echo "$caller sync-project: unknown flag '$1'" >&2
+          exit 1
+          ;;
+        *)
+          [ -z "$sync_dir" ] || { echo "$caller sync-project: unexpected argument '$1'" >&2; exit 1; }
+          sync_dir=$1
+          ;;
+      esac
+      shift
+    done
+    [ -n "$sync_dir" ] || { echo "Usage: $caller sync-project <local_dir> [--name <repo>] [--autocommit]" >&2; exit 1; }
+    [ -d "$sync_dir" ] || { echo "$caller sync-project: directory not found: $sync_dir" >&2; exit 1; }
+    sync_dir=$(cd "$sync_dir" && pwd -P)
+    [ -n "$sync_name" ] || sync_name=$(basename "$sync_dir")
+
+    if ! git -C "$sync_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      if [ "$sync_autocommit" != "1" ]; then
+        echo "$caller sync-project: $sync_dir is not a git repository (pass --autocommit to initialize main)." >&2
+        exit 1
+      fi
+      git -C "$sync_dir" init -q -b main
+    fi
+
+    if [ -d "$sync_dir/.git/info" ]; then
+      if ! grep -qxF '.dev-container-adopted' "$sync_dir/.git/info/exclude" 2>/dev/null; then
+        printf '%s\n' '.dev-container-adopted' >> "$sync_dir/.git/info/exclude"
+      fi
+    fi
+
+    dirty=$(git -C "$sync_dir" status --porcelain 2>/dev/null || true)
+    if [ -n "$dirty" ]; then
+      if [ "$sync_autocommit" != "1" ]; then
+        echo "$caller sync-project: $sync_dir has uncommitted changes (commit them or pass --autocommit)." >&2
+        exit 1
+      fi
+      git -C "$sync_dir" add -A
+      git -C "$sync_dir" reset -q -- .env '.env.*' '*.pem' '*.key' .dev-container-adopted 2>/dev/null || true
+      [ -f "$sync_dir/.env.example" ] && git -C "$sync_dir" add -f -- .env.example 2>/dev/null || true
+      [ -f "$sync_dir/.env.test" ] && git -C "$sync_dir" add -f -- .env.test 2>/dev/null || true
+      if ! git -C "$sync_dir" diff --cached --quiet 2>/dev/null || ! git -C "$sync_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+        if git -C "$sync_dir" config user.name >/dev/null 2>&1 && git -C "$sync_dir" config user.email >/dev/null 2>&1; then
+          git -C "$sync_dir" commit -q --allow-empty -m "Initial commit"
+        else
+          git -C "$sync_dir" -c user.name="dev-container" -c user.email="dev-container@local" commit -q --allow-empty -m "Initial commit"
+        fi
+      fi
+    fi
+
+    sync_cmd=$(build_remote_cmd sync-project --stdin --name "$sync_name")
+    sync_rc=0
+    (
+      cd "$sync_dir" &&
+      find . -mindepth 1 \( -name '.env' -o -name '*.pem' -o -name '*.key' -o -name '.dev-container-adopted' \) -prune \
+        -o \( -name '.env.*' ! -name '.env.example' ! -name '.env.test' \) -prune \
+        -o \( -type f -o -type l \) -print | tar -cf - -T -
+    ) | ssh -T "$ssh_target" "$sync_cmd" || sync_rc=$?
+    if [ "$sync_rc" -eq 255 ]; then
+      echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255)." >&2
+      exit 1
+    fi
+    [ "$sync_rc" -eq 0 ] || exit "$sync_rc"
+    printf '1\n' > "$sync_dir/.dev-container-adopted"
+    exit 0
+  fi
+fi
 
 if [ "${1:-}" = "get" ]; then
   get_passthrough=0
@@ -140,18 +294,15 @@ if [ "${1:-}" = "get" ]; then
       fi
       get_tmp="$get_dst.tmp.$$"
       rm -f "$get_tmp"
+      get_cmd=$(build_remote_cmd get "$get_slot" --stdout "$get_src" "$@")
       get_rc=0
-      if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-        # shellcheck disable=SC2086
-        docker exec -i --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container get "$get_slot" --stdout "$get_src" "$@" >"$get_tmp" || get_rc=$?
-      else
-        # shellcheck disable=SC2086
-        docker exec -i --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          "$name" dev-container get "$get_slot" --stdout "$get_src" "$@" >"$get_tmp" || get_rc=$?
-      fi
+      ssh -T "$ssh_target" "$get_cmd" >"$get_tmp" || get_rc=$?
       if [ "$get_rc" -ne 0 ]; then
         rm -f "$get_tmp"
+        if [ "$get_rc" -eq 255 ]; then
+          echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255)." >&2
+          exit 1
+        fi
         exit "$get_rc"
       fi
       if ! mv -f "$get_tmp" "$get_dst"; then
@@ -170,53 +321,46 @@ if [ "${1:-}" = "expose" ]; then
   done
   if [ "$exp_help" = "0" ]; then
     shift
+    plan_cmd=$(build_remote_cmd expose-plan "$@")
     exp_rc=0
-    if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-      # shellcheck disable=SC2086
-      exp_plan=$(docker exec -i --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-        -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container expose-plan "$@") || exp_rc=$?
-    else
-      # shellcheck disable=SC2086
-      exp_plan=$(docker exec -i --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-        "$name" dev-container expose-plan "$@") || exp_rc=$?
-    fi
+    exp_plan=$(ssh -T "$ssh_target" "$plan_cmd") || exp_rc=$?
     if [ "$exp_rc" -ne 0 ]; then
+      if [ "$exp_rc" -eq 255 ]; then
+        echo "$caller: cannot reach engine via SSH target '$ssh_target' (ssh exit 255)." >&2
+        exit 1
+      fi
       exit "$exp_rc"
     fi
-    exp_ssh_port=
-    exp_key=
+    exp_bp=
     exp_th=
     exp_tp=
     exp_ports=
     while IFS='=' read -r exp_k exp_v; do
       case "$exp_k" in
-        ssh_port) exp_ssh_port=$exp_v ;;
-        key) exp_key=$exp_v ;;
+        bridge_port) exp_bp=$exp_v ;;
         target_host) exp_th=$exp_v ;;
         target_port) exp_tp=$exp_v ;;
         host_port) exp_ports="${exp_ports:+$exp_ports }$exp_v" ;;
       esac
-    done <<EOF
+    done <<EOF_PLAN
 $exp_plan
-EOF
-    if [ -z "$exp_ssh_port" ] || [ -z "$exp_key" ] || [ -z "$exp_th" ] || [ -z "$exp_tp" ] || [ -z "$exp_ports" ]; then
+EOF_PLAN
+    if [ -z "$exp_bp" ] || [ -z "$exp_th" ] || [ -z "$exp_tp" ] || [ -z "$exp_ports" ]; then
       echo "$caller expose: invalid expose-plan output" >&2
       exit 1
     fi
+    exp_slot=${1:-}
+    exp_target=${2:-}
+    exp_hold_cmd=$(build_remote_cmd expose-hold "$exp_slot" "$exp_target" --bridge-port "$exp_bp")
     for exp_hp in $exp_ports; do
-      exp_local_cmd="printf 'EXPOSED http://localhost:%s -> %s:%s\\n' '$exp_hp' '$exp_th' '$exp_tp'"
+      printf 'EXPOSED http://localhost:%s -> %s:%s\n' "$exp_hp" "$exp_th" "$exp_tp" >&2
       exp_ssh_rc=0
-      ssh -N \
+      ssh -T \
         -o ExitOnForwardFailure=yes \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
         -o ServerAliveInterval=15 \
-        -o PermitLocalCommand=yes \
-        -o "LocalCommand=$exp_local_cmd" \
-        -L "127.0.0.1:${exp_hp}:${exp_th}:${exp_tp}" \
-        -i "$exp_key" \
-        -p "$exp_ssh_port" \
-        -l node 127.0.0.1 || exp_ssh_rc=$?
+        -L "127.0.0.1:${exp_hp}:127.0.0.1:${exp_bp}" \
+        "$ssh_target" \
+        "$exp_hold_cmd" || exp_ssh_rc=$?
       if [ "$exp_ssh_rc" -eq 0 ]; then
         exit 0
       fi
@@ -229,53 +373,27 @@ EOF
   fi
 fi
 
-if [ "${1:-}" = "put" ]; then
-  if [ "${3:-}" = "--stdin" ]; then
-    if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-      exec docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-        -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container "$@"
-    fi
-    exec docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-      "$name" dev-container "$@"
-  elif [ $# -eq 4 ]; then
-    slot="$2"
-    src="$3"
-    dst="$4"
-    if [ ! -e "$src" ]; then
-      echo "$caller put: no such file or directory on this host: $src" >&2
-      exit 1
-    fi
-    case "$dst" in
-      /*) echo "$caller put: <dst> is relative to the slot's workspace (/workspace), not absolute: $dst" >&2; exit 1 ;;
-      ..|../*|*/..|*/../*) echo "$caller put: <dst> must stay inside the slot's workspace: $dst" >&2; exit 1 ;;
-    esac
-    if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-      if [ -d "$src" ]; then
-        tar -C "$src" -cf - . | docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container put "$slot" --stdin-tar "$dst"
-      else
-        docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container put "$slot" --stdin "$dst" <"$src"
-      fi
-      exit $?
-    else
-      if [ -d "$src" ]; then
-        tar -C "$src" -cf - . | docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          "$name" dev-container put "$slot" --stdin-tar "$dst"
-      else
-        docker exec -i --user="$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-          "$name" dev-container put "$slot" --stdin "$dst" <"$src"
-      fi
-      exit $?
-    fi
+if [ "${1:-}" = "put" ] && [ "${3:-}" != "--stdin" ] && [ "${3:-}" != "--stdin-tar" ] && [ $# -eq 4 ]; then
+  slot="$2"
+  src="$3"
+  dst="$4"
+  if [ ! -e "$src" ]; then
+    echo "$caller put: no such file or directory on this host: $src" >&2
+    exit 1
   fi
+  case "$dst" in
+    /*) echo "$caller put: <dst> is relative to the slot's workspace (/workspace), not absolute: $dst" >&2; exit 1 ;;
+    ..|../*|*/..|*/../*) echo "$caller put: <dst> must stay inside the slot's workspace: $dst" >&2; exit 1 ;;
+  esac
+  if [ -d "$src" ]; then
+    put_cmd=$(build_remote_cmd put "$slot" --stdin-tar "$dst")
+    tar -C "$src" -cf - . | run_ssh_checked "$put_cmd"
+  else
+    put_cmd=$(build_remote_cmd put "$slot" --stdin "$dst")
+    run_ssh_checked "$put_cmd" <"$src"
+  fi
+  exit $?
 fi
 
-if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-  # shellcheck disable=SC2086
-  exec docker exec -i $tty --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-    -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container "$@"
-fi
-# shellcheck disable=SC2086
-exec docker exec -i $tty --user="$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
-  "$name" dev-container "$@"
+remote_cmd=$(build_remote_cmd "$@")
+run_ssh_checked "$remote_cmd"

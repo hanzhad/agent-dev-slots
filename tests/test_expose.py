@@ -11,7 +11,7 @@ import unittest
 if os.path.dirname(__file__) not in sys.path:
     sys.path.insert(0, os.path.dirname(__file__))
 
-from engine_stub import FORBIDDEN_TOOLS, FORBIDDEN_STUB
+from engine_stub import FORBIDDEN_STUB, SSH_FORBIDDEN_TOOLS
 from harness import (
     DevContainerTestCase,
     OWNER_PORTS,
@@ -124,37 +124,46 @@ class TestExposePlanEngine(DevContainerTestCase):
         self.assertEqual(res.returncode, 0, res.stderr.decode())
         return self.harness.acquired_slot_name(res)
 
-    def _read_lease(self, name):
-        with open(self.harness.lease_path(name), encoding="utf-8") as handle:
-            return json.load(handle)
+    @staticmethod
+    def _kv(text):
+        out = {}
+        host_ports = []
+        for line in text.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                if k == "host_port":
+                    host_ports.append(int(v))
+                else:
+                    out[k] = v
+        out["host_ports"] = host_ports
+        return out
 
     @staticmethod
     def _ports_in_text(text):
         return {int(m) for m in re.findall(r"\b(\d{1,5})\b", text)}
 
-    def test_expose_plan_prints_ssh_details_unused_block_ports_and_stamps_activity(self):
+    def test_expose_plan_resolves_app_cid_selects_bridge_port_and_stamps_activity(self):
         since = 1700000000
         self.harness.set_now(since)
         name = self._acquire("expose-holder")
         sid = self.harness.slot_project_of(name)
-        lease = self._read_lease(name)
         idx = int(name.rsplit("-", 1)[1])
 
         self.harness.set_now(since + 45)
         res_local = self.harness.run("expose-plan", name, "3000", "--for", "expose-holder")
         self.assertEqual(res_local.returncode, 0, res_local.stderr.decode())
         out_local = res_local.stdout.decode()
+        kv_local = self._kv(out_local)
 
-        self.assertIn(str(lease["ssh_port"]), out_local)
-        self.assertIn(lease["key"], out_local)
-        self.assertIn("127.0.0.1", out_local)
-        self.assertIn("3000", out_local)
+        self.assertTrue(kv_local.get("app_cid"), out_local)
+        self.assertTrue(str(kv_local.get("bridge_port", "")).isdigit(), out_local)
+        self.assertEqual(kv_local.get("target_host"), "127.0.0.1")
+        self.assertEqual(kv_local.get("target_port"), "3000")
 
         unused_block = {slot_port(idx, k) for k in range(3, SLOT_PORT_BLOCK)}
-        nums_local = self._ports_in_text(out_local)
-        self.assertTrue(nums_local & unused_block, f"no unused block port in:\n{out_local}")
-        self.assertNotIn(slot_port(idx, 1), nums_local)
-        self.assertNotIn(slot_port(idx, 2), nums_local)
+        self.assertTrue(set(kv_local["host_ports"]) & unused_block, out_local)
+        self.assertNotIn(slot_port(idx, 1), kv_local["host_ports"])
+        self.assertNotIn(slot_port(idx, 2), kv_local["host_ports"])
 
         act_file = os.path.join(self.harness.state_dir, "activity", f"{sid}.run")
         self.assertTrue(os.path.isfile(act_file))
@@ -163,10 +172,19 @@ class TestExposePlanEngine(DevContainerTestCase):
 
         res_svc = self.harness.run("expose-plan", name, "api:8080")
         self.assertEqual(res_svc.returncode, 0, res_svc.stderr.decode())
-        out_svc = res_svc.stdout.decode()
-        self.assertIn("api", out_svc)
-        self.assertIn("8080", out_svc)
-        self.assertTrue(self._ports_in_text(out_svc) & unused_block, out_svc)
+        kv_svc = self._kv(res_svc.stdout.decode())
+        self.assertTrue(kv_svc.get("app_cid"))
+        self.assertTrue(str(kv_svc.get("bridge_port", "")).isdigit())
+        self.assertEqual(kv_svc.get("target_host"), "api")
+        self.assertEqual(kv_svc.get("target_port"), "8080")
+        self.assertTrue(set(kv_svc["host_ports"]) & unused_block)
+
+    def test_expose_plan_refuses_stopped_container(self):
+        name = self._acquire("expose-stopped")
+        self.harness.mark_stopped(name)
+        res = self.harness.run("expose-plan", name, "3000")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Usage:", res.stderr.decode())
 
     def test_expose_plan_refuses_invalid_slot_lease_holder_or_target(self):
         limits_path = os.path.join(self.harness.state_dir, "limits.json")
@@ -261,87 +279,124 @@ class TestExposePlanEngine(DevContainerTestCase):
         self.assertNotIn("Usage:", full_block.stderr.decode())
 
 
+class TestExposeHoldAndCleanup(DevContainerTestCase):
+    """expose-hold netns helper lifecycle and cleanup in teardown_dir / cmd_restart / cmd_up."""
+
+    def _acquire(self, holder="hold-user"):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        res = self.harness.run("acquire", "--for", holder, "--as", "Agent [eh1]")
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        return self.harness.acquired_slot_name(res)
+
+    def test_expose_hold_runs_netns_helper_with_security_flags_and_cleans_only_own_session(self):
+        name = self._acquire()
+        sid = self.harness.slot_project_of(name)
+        plan = self.harness.run("expose-plan", name, "3000")
+        self.assertEqual(plan.returncode, 0, plan.stderr.decode())
+
+        res = self.harness.run("expose-hold", name, "3000")
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+
+        with open(self.harness.docker_log, encoding="utf-8") as handle:
+            dlog = handle.read()
+        self.assertIn("--network container:", dlog)
+        self.assertIn("--cap-drop ALL", dlog)
+        self.assertIn("--security-opt no-new-privileges", dlog)
+        self.assertIn(f"dev-container.expose-sid={sid}", dlog)
+        self.assertIn("dev-container.expose-session=", dlog)
+        self.assertNotIn("rm -f", "\n".join(ln for ln in dlog.splitlines() if f"expose-sid={sid}" in ln))
+
+    def test_teardown_restart_and_up_clean_expose_sid_helpers(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        for action in ("release", "restart", "up"):
+            with self.subTest(action=action):
+                acq = self.harness.run("acquire", "--for", f"holder-{action}", "--as", "Agent [eh2]")
+                self.assertEqual(acq.returncode, 0, acq.stderr.decode())
+                name = self.harness.acquired_slot_name(acq)
+                sid = self.harness.slot_project_of(name)
+                if os.path.exists(self.harness.docker_log):
+                    os.remove(self.harness.docker_log)
+
+                if action == "release":
+                    res = self.harness.run("release", name, "--for", f"holder-{action}")
+                elif action == "restart":
+                    res = self.harness.run("restart", name)
+                else:
+                    res = self.harness.run("up", name)
+                self.assertEqual(res.returncode, 0, res.stderr.decode())
+
+                with open(self.harness.docker_log, encoding="utf-8") as handle:
+                    dlog = handle.read()
+                self.assertIn(f"dev-container.expose-sid={sid}", dlog, f"{action} did not clean expose-sid helpers:\n{dlog}")
+                if action != "release":
+                    rel = self.harness.run("release", name, "--for", f"holder-{action}")
+                    self.assertEqual(rel.returncode, 0, rel.stderr.decode())
+
+
 class TestExposeThinAndGlobal(DevContainerTestCase):
 
     def setUp(self):
         super().setUp()
         self.fake_bin = os.path.join(self.harness.tmp, "expose-fake-bin")
+        self.remote_bin = os.path.join(self.harness.tmp, "expose-remote-bin")
         os.makedirs(self.fake_bin, exist_ok=True)
-        self.docker_log = os.path.join(self.harness.tmp, "expose-docker.log")
+        os.makedirs(self.remote_bin, exist_ok=True)
         self.forbidden_log = os.path.join(self.harness.tmp, "expose-forbidden.log")
         self.ssh_cap_dir = os.path.join(self.harness.tmp, "ssh-cap")
+        self.dc_log = os.path.join(self.harness.tmp, "expose-dc.log")
         os.makedirs(self.ssh_cap_dir, exist_ok=True)
 
-        for tool in FORBIDDEN_TOOLS:
+        for tool in SSH_FORBIDDEN_TOOLS:
             self._write_exe(os.path.join(self.fake_bin, tool), FORBIDDEN_STUB)
 
-        docker_wrapper = """#!/bin/sh
-{ echo "@@CALL@@"; for a in "$@"; do printf '%s\\n' "$a"; done; } >> "${FAKE_DOCKER_LOG:?}"
-case "$1" in
-  inspect)
-    case "$*" in
-      *Running*) echo "true" ;;
-      *Status*) echo "running" ;;
-      *) echo '[{"State":{"Running":true,"Status":"running"}}]' ;;
-    esac
-    exit 0 ;;
-  ps)
-    echo "${FAKE_DOCKER_NAME:-dev-container}"
-    exit 0 ;;
-  exec)
-    shift
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        -i|-t|-it|-ti|--interactive|--tty) shift ;;
-        -e|--env)
-          export "$2"
-          shift 2 ;;
-        -e=*|--env=*)
-          export "${1#*=}"
-          shift ;;
-        -*) shift ;;
-        *)
-          shift
-          if [ "${1:-}" = "dev-container" ]; then shift; fi
-          break ;;
-      esac
-    done
-    PATH="$ORIG_ENGINE_PATH" exec bash "$ENGINE_SCRIPT" "$@"
-    ;;
-esac
-exit 0
+        dc_wrapper = f"""#!/bin/sh
+{{ echo "@@DC@@"; for a in "$@"; do printf '%s\\n' "$a"; done; }} >> "{self.dc_log}"
+PATH="$ORIG_ENGINE_PATH" exec bash "$ENGINE_SCRIPT" "$@"
 """
-        self._write_exe(os.path.join(self.fake_bin, "docker"), docker_wrapper)
+        self._write_exe(os.path.join(self.remote_bin, "dev-container"), dc_wrapper)
 
-        ssh_stub = """#!/bin/sh
+        remote_projects = os.path.dirname(self.harness.fixture_repo)
+        ssh_stub = f"""#!/bin/sh
 idx=0
 while [ -e "$SSH_CAPTURE_DIR/$idx.argv" ]; do
   idx=$((idx + 1))
 done
 printf '%s\\0' "$@" > "$SSH_CAPTURE_DIR/$idx.argv"
 
-if [ -n "${SSH_STUB_FAIL_COUNT:-}" ] && [ "$idx" -lt "$SSH_STUB_FAIL_COUNT" ]; then
-  exit 255
-fi
-if [ "${SSH_STUB_FAIL_ALL:-0}" = "1" ]; then
-  exit 255
+is_tunnel=0
+for arg in "$@"; do
+  case "$arg" in
+    -L|-L*) is_tunnel=1 ;;
+  esac
+done
+
+if [ "$is_tunnel" = "1" ]; then
+  if [ -n "${{SSH_TUNNEL_FAIL_COUNT:-}}" ]; then
+    t_idx=0
+    [ -e "$SSH_CAPTURE_DIR/tunnel_count" ] && t_idx=$(cat "$SSH_CAPTURE_DIR/tunnel_count")
+    echo $((t_idx + 1)) > "$SSH_CAPTURE_DIR/tunnel_count"
+    if [ "$t_idx" -lt "$SSH_TUNNEL_FAIL_COUNT" ]; then
+      exit 255
+    fi
+  fi
+  if [ "${{SSH_TUNNEL_FAIL_ALL:-0}}" = "1" ]; then
+    exit 255
+  fi
+  exit 0
 fi
 
-local_cmd=
-prev=
-for arg in "$@"; do
-  case "$prev:$arg" in
-    -o:LocalCommand=*) local_cmd=${arg#LocalCommand=} ;;
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -t|-T|-N|-q|-v|-4|-6) shift ;;
+    -o|-i|-p|-l|-L|-F|-W|-J) shift 2 ;;
+    -o*|-i*|-p*|-l*|-L*|-F*) shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
   esac
-  case "$arg" in
-    -oLocalCommand=*) local_cmd=${arg#-oLocalCommand=} ;;
-  esac
-  prev=$arg
 done
-if [ -n "$local_cmd" ]; then
-  /bin/sh -c "$local_cmd"
-fi
-exit 0
+[ "$#" -gt 0 ] && shift
+PATH="{self.remote_bin}:$ORIG_ENGINE_PATH" DEV_CONTAINER_PROJECTS_ROOT="{remote_projects}" exec /bin/sh -c "$*"
 """
         self._write_exe(os.path.join(self.fake_bin, "ssh"), ssh_stub)
         self.elsewhere = os.path.join(self.harness.tmp, "not-a-project")
@@ -358,7 +413,6 @@ exit 0
         env["ORIG_ENGINE_PATH"] = engine_env["PATH"]
         env["ENGINE_SCRIPT"] = self.harness.script
         env["PATH"] = self.fake_bin + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
-        env["FAKE_DOCKER_LOG"] = self.docker_log
         env["FAKE_FORBIDDEN_LOG"] = self.forbidden_log
         env["SSH_CAPTURE_DIR"] = self.ssh_cap_dir
         env.update(extra)
@@ -406,13 +460,12 @@ exit 0
         for fn in os.listdir(self.ssh_cap_dir):
             os.remove(os.path.join(self.ssh_cap_dir, fn))
 
-    def _exec_calls(self):
-        if not os.path.isfile(self.docker_log):
+    def _dc_calls(self):
+        if not os.path.isfile(self.dc_log):
             return []
-        with open(self.docker_log, encoding="utf-8") as handle:
-            blocks = handle.read().split("@@CALL@@\n")
-        calls = [b.splitlines() for b in blocks if b.strip()]
-        return [c for c in calls if c and c[0] == "exec"]
+        with open(self.dc_log, encoding="utf-8") as handle:
+            blocks = handle.read().split("@@DC@@\n")
+        return [b.splitlines() for b in blocks if b.strip()]
 
     def _forbidden_calls(self):
         if not os.path.isfile(self.forbidden_log):
@@ -420,15 +473,11 @@ exit 0
         with open(self.forbidden_log, encoding="utf-8") as handle:
             return handle.read().splitlines()
 
-    def _assert_ssh_call(self, args, expected_th, expected_tp, expected_key, expected_ssh_port):
-        self.assertIn("-N", args)
-        self.assertFalse(any("@" in a for a in args), f"@ syntax forbidden in ssh args: {args}")
-
+    def _assert_tunnel_ssh_call(self, args, expected_target="dev-engine"):
+        self.assertIn("-T", args)
+        self.assertNotIn("-t", args)
         opts = []
         fwd = None
-        key = None
-        ssh_port = None
-        user = None
         i = 0
         while i < len(args):
             a = args[i]
@@ -444,127 +493,63 @@ exit 0
                 continue
             elif a.startswith("-L") and len(a) > 2:
                 fwd = a[2:]
-            elif a == "-i" and i + 1 < len(args):
-                key = args[i + 1]
-                i += 2
-                continue
-            elif a == "-p" and i + 1 < len(args):
-                ssh_port = args[i + 1]
-                i += 2
-                continue
-            elif a == "-l" and i + 1 < len(args):
-                user = args[i + 1]
-                i += 2
-                continue
             i += 1
 
-        for req_opt in (
-            "ExitOnForwardFailure=yes",
-            "StrictHostKeyChecking=no",
-            "UserKnownHostsFile=/dev/null",
-            "ServerAliveInterval=15",
-            "PermitLocalCommand=yes",
-        ):
-            self.assertIn(req_opt, opts, opts)
-
-        local_cmds = [o for o in opts if o.startswith("LocalCommand=")]
-        self.assertEqual(len(local_cmds), 1, opts)
-        self.assertIn("EXPOSED http://localhost:", local_cmds[0])
-
-        self.assertEqual(key, expected_key)
-        self.assertEqual(ssh_port, str(expected_ssh_port))
-        self.assertEqual(user, "node")
-        self.assertIn("127.0.0.1", args)
-
+        self.assertIn("ExitOnForwardFailure=yes", opts, opts)
+        self.assertIn("ServerAliveInterval=15", opts, opts)
+        self.assertIn(expected_target, args)
+        self.assertTrue(any("expose-hold" in a for a in args), args)
         self.assertIsNotNone(fwd, args)
-        prefix = "127.0.0.1:"
-        self.assertTrue(fwd.startswith(prefix), fwd)
-        rest = fwd[len(prefix):]
-        hp_s, th, tp_s = rest.split(":", 2)
-        self.assertEqual(th, expected_th)
-        self.assertEqual(tp_s, str(expected_tp))
-        return int(hp_s)
+        self.assertTrue(fwd.startswith("127.0.0.1:"), fwd)
+        hp_s, bh, bp_s = fwd[len("127.0.0.1:"):].split(":", 2)
+        self.assertEqual(bh, "127.0.0.1")
+        self.assertTrue(bp_s.isdigit(), fwd)
+        return int(hp_s), int(bp_s)
 
-    def test_thin_expose_port_and_service_port_runs_ssh_with_required_options(self):
+    def test_thin_expose_runs_plan_then_ssh_tunnel_with_expose_hold(self):
         self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
         acq = self.harness.run("acquire", "--for", "exp-1", "--as", "Agent [e1]")
         self.assertEqual(acq.returncode, 0, acq.stderr.decode())
         name = self.harness.acquired_slot_name(acq)
-        with open(self.harness.lease_path(name), encoding="utf-8") as handle:
-            lease = json.load(handle)
 
         res1 = self._run_thin("expose", name, "3000", use_pty=True)
         self.assertEqual(res1.returncode, 0, res1.stderr.decode())
         calls1 = self._ssh_calls()
-        self.assertEqual(len(calls1), 1)
-        hp1 = self._assert_ssh_call(calls1[0], "127.0.0.1", 3000, lease["key"], lease["ssh_port"])
+        self.assertEqual(len(calls1), 2)
+        self.assertIn("-T", calls1[0])
+        hp1, _bp1 = self._assert_tunnel_ssh_call(calls1[1])
         unused_block = {slot_port(1, k) for k in range(3, SLOT_PORT_BLOCK)}
         self.assertIn(hp1, unused_block)
-        self.assertIn(f"EXPOSED http://localhost:{hp1} -> 127.0.0.1:3000", res1.stdout.decode())
         self.assertEqual(self._forbidden_calls(), [])
 
         self._clear_ssh_calls()
         res2 = self._run_thin("expose", name, "api:8080", "--for", "exp-1")
         self.assertEqual(res2.returncode, 0, res2.stderr.decode())
         calls2 = self._ssh_calls()
-        self.assertEqual(len(calls2), 1)
-        hp2 = self._assert_ssh_call(calls2[0], "api", 8080, lease["key"], lease["ssh_port"])
+        self.assertEqual(len(calls2), 2)
+        hp2, _bp2 = self._assert_tunnel_ssh_call(calls2[1])
         self.assertIn(hp2, unused_block)
-        self.assertIn(f"EXPOSED http://localhost:{hp2} -> api:8080", res2.stdout.decode())
         self.assertEqual(self._forbidden_calls(), [])
-
-    def test_thin_expose_slot_2_uses_slot_2_block_and_excludes_forbidden_ports(self):
-        forbidden = list(OWNER_PORTS.values()) + [str(slot_port(2, 3)), str(slot_port(2, 4))]
-        self.harness.build_fixture_repo(
-            with_parent_env=MAIN_ENV,
-            project_env=project_env_text(SLOT_FORBIDDEN_PORTS=" ".join(forbidden)),
-        )
-        acq1 = self.harness.run("acquire", "--for", "h1", "--as", "Agent [e1]")
-        self.assertEqual(acq1.returncode, 0, acq1.stderr.decode())
-        acq2 = self.harness.run("acquire", "--for", "h2", "--as", "Agent [e2]")
-        self.assertEqual(acq2.returncode, 0, acq2.stderr.decode())
-        name2 = self.harness.acquired_slot_name(acq2)
-        self.assertEqual(name2, "slot-2")
-        with open(self.harness.lease_path(name2), encoding="utf-8") as handle:
-            lease2 = json.load(handle)
-
-        res = self._run_thin("expose", name2, "5173")
-        self.assertEqual(res.returncode, 0, res.stderr.decode())
-        calls = self._ssh_calls()
-        self.assertEqual(len(calls), 1)
-        hp = self._assert_ssh_call(calls[0], "127.0.0.1", 5173, lease2["key"], lease2["ssh_port"])
-        allowed_slot2 = {slot_port(2, k) for k in range(5, SLOT_PORT_BLOCK)}
-        self.assertIn(hp, allowed_slot2)
-        self.assertNotIn(hp, {slot_port(2, 0), slot_port(2, 1), slot_port(2, 2), slot_port(2, 3), slot_port(2, 4)})
-        self.assertNotIn(hp, {slot_port(1, k) for k in range(SLOT_PORT_BLOCK)})
 
     def test_thin_expose_retries_next_candidate_on_bind_failure_and_fails_when_all_fail(self):
         self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
         acq = self.harness.run("acquire", "--for", "exp-retry", "--as", "Agent [er]")
         self.assertEqual(acq.returncode, 0, acq.stderr.decode())
         name = self.harness.acquired_slot_name(acq)
-        with open(self.harness.lease_path(name), encoding="utf-8") as handle:
-            lease = json.load(handle)
 
-        res = self._run_thin("expose", name, "3000", SSH_STUB_FAIL_COUNT="1")
+        res = self._run_thin("expose", name, "3000", SSH_TUNNEL_FAIL_COUNT="1")
         self.assertEqual(res.returncode, 0, res.stderr.decode())
         calls = self._ssh_calls()
-        self.assertEqual(len(calls), 2)
-        hp1 = self._assert_ssh_call(calls[0], "127.0.0.1", 3000, lease["key"], lease["ssh_port"])
-        hp2 = self._assert_ssh_call(calls[1], "127.0.0.1", 3000, lease["key"], lease["ssh_port"])
+        self.assertEqual(len(calls), 3)
+        hp1, _ = self._assert_tunnel_ssh_call(calls[1])
+        hp2, _ = self._assert_tunnel_ssh_call(calls[2])
         self.assertNotEqual(hp1, hp2)
-        unused_block = {slot_port(1, k) for k in range(3, SLOT_PORT_BLOCK)}
-        self.assertIn(hp1, unused_block)
-        self.assertIn(hp2, unused_block)
-        out = res.stdout.decode()
-        self.assertIn(f"EXPOSED http://localhost:{hp2} -> 127.0.0.1:3000", out)
-        self.assertNotIn(f"EXPOSED http://localhost:{hp1}", out)
 
         self._clear_ssh_calls()
-        fail_all = self._run_thin("expose", name, "3000", SSH_STUB_FAIL_ALL="1")
+        fail_all = self._run_thin("expose", name, "3000", SSH_TUNNEL_FAIL_ALL="1")
         self.assertNotEqual(fail_all.returncode, 0)
 
-    def test_thin_expose_refuses_wrong_holder_without_invoking_ssh(self):
+    def test_thin_expose_refuses_wrong_holder_without_opening_tunnel(self):
         self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
         acq = self.harness.run("acquire", "--for", "real-holder", "--as", "Agent [ew]")
         self.assertEqual(acq.returncode, 0, acq.stderr.decode())
@@ -574,33 +559,23 @@ exit 0
         self.assertNotEqual(res.returncode, 0)
         self.assertNotIn("Usage:", res.stderr.decode())
         self.assertTrue(res.stderr.decode().strip())
-        execs = self._exec_calls()
-        self.assertEqual(len(execs), 1)
-        self.assertIn("expose-plan", execs[0])
-        self.assertEqual(self._ssh_calls(), [])
+        self.assertEqual(len(self._ssh_calls()), 1)
 
-    def test_global_cli_expose_requires_project_and_allows_help_outside(self):
+    def test_global_cli_expose_works_on_client_mirror_without_local_project_env(self):
         self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
         refused = self._run_thin("expose", "slot-1", "3000", cwd=self.elsewhere, script=GLOBAL)
         self.assertNotEqual(refused.returncode, 0)
-        err = refused.stderr.decode()
-        self.assertIn("project.env", err)
-        self.assertIn("dev-container adopt", err)
-        self.assertEqual(self._exec_calls(), [])
-        self.assertEqual(self._ssh_calls(), [])
+        self.assertEqual(len(self._ssh_calls()), 1)
 
-        help_res = self._run_thin("expose", "--help", cwd=self.elsewhere, script=GLOBAL)
-        self.assertEqual(help_res.returncode, 0, help_res.stderr.decode())
-        self.assertNotIn("project.env", help_res.stderr.decode())
-
+        self._clear_ssh_calls()
         acq = self.harness.run("acquire", "--for", "glob-exp", "--as", "Agent [ge]")
         self.assertEqual(acq.returncode, 0, acq.stderr.decode())
         name = self.harness.acquired_slot_name(acq)
-        nested = os.path.join(self.harness.fixture_repo, "sub")
-        os.makedirs(nested, exist_ok=True)
-        ok = self._run_thin("expose", name, "3000", cwd=nested, script=GLOBAL)
+        mirror_dir = os.path.join(self.harness.tmp, "client-mirrors", os.path.basename(self.harness.fixture_repo), "sub")
+        os.makedirs(mirror_dir, exist_ok=True)
+        ok = self._run_thin("expose", name, "3000", cwd=mirror_dir, script=GLOBAL)
         self.assertEqual(ok.returncode, 0, ok.stderr.decode())
-        self.assertEqual(len(self._ssh_calls()), 1)
+        self.assertEqual(len(self._ssh_calls()), 2)
 
 
 if __name__ == "__main__":

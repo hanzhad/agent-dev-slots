@@ -11,7 +11,7 @@ if os.path.dirname(__file__) not in sys.path:
 
 import test_schedule
 import test_unlock
-from engine_stub import FakeDockerCase, THIN
+from engine_stub import FakeSshCase, THIN
 from harness import PROJECT_PREFIX, REPO_ROOT, SCRIPT_REL
 
 
@@ -319,39 +319,29 @@ class TestStatusJsonArchives(StatusCase):
         self.assertEqual(archives[0].get("age"), 125)
 
 
-class TestStatusThin(FakeDockerCase):
+class TestStatusThin(FakeSshCase):
 
     def thin(self, *args, state="running", **extra):
         cwd = os.path.join(self.projects, "some-project")
         os.makedirs(cwd, exist_ok=True)
-        env = self.env(FAKE_DOCKER_STATE=state, PWD=cwd, **extra)
+        env = self.env(FAKE_SSH_STATE=state, PWD=cwd, **extra)
         return self.sh(THIN, *args, cwd=cwd, env=env)
 
     def test_status_thin_stopped_engine_human(self):
         result = self.thin("status", state="stopped")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         out = result.stdout.decode() + result.stderr.decode()
-        self.assertIn("not running", out)
+        self.assertRegex(out.lower(), r"not running|stopped|unreachable")
 
     def test_status_thin_stopped_engine_json(self):
         result = self.thin("status", "--json", state="stopped")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         data = json.loads(result.stdout.decode())
         self.assertEqual(data.get("version"), 1)
-        self.assertIn(data.get("engine", data.get("status")), ("not running", "stopped", "exited"))
-
-    def test_status_thin_missing_engine_human(self):
-        result = self.thin("status", state="missing")
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        out = result.stdout.decode() + result.stderr.decode()
-        self.assertIn("not installed", out)
-
-    def test_status_thin_missing_engine_json(self):
-        result = self.thin("status", "--json", state="missing")
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        data = json.loads(result.stdout.decode())
-        self.assertEqual(data.get("version"), 1)
-        self.assertIn(data.get("engine", data.get("status")), ("not installed", "missing"))
+        self.assertIn(data.get("engine", data.get("status")), ("not running", "stopped", "exited", "unreachable"))
+        self.assertEqual(data.get("slots"), [])
+        self.assertEqual(data.get("cleaners"), {})
+        self.assertEqual(data.get("archives"), [])
 
 
 class TestOnDemandCommands(StatusCase):

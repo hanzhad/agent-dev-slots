@@ -104,6 +104,7 @@ class RealEngineCase(unittest.TestCase):
     def setUp(self):
         self.uid = secrets.token_hex(3)
         self.name = f"dct{self.uid}-engine"
+        self.ssh_target = f"dct{self.uid}-ssh"
         self.image = f"dct{self.uid}-engine:local" if self.fresh_image else shared_engine_image()
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dct-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -114,6 +115,11 @@ class RealEngineCase(unittest.TestCase):
         for path in (self.home, self.projects, self.limits):
             os.makedirs(path)
         write(os.path.join(self.limits, "memory-floor-mb"), "2048\n")
+        self.ssh_key = os.path.join(self.tmp, "id_ed25519")
+        subprocess.run(
+            ["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", self.ssh_key],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
         self.addCleanup(self.cleanup_docker)
         self.install()
 
@@ -139,7 +145,12 @@ class RealEngineCase(unittest.TestCase):
         env = dict(os.environ)
         for name in ("DEV_CONTAINER_HOME", "DOCKER_HOST"):
             env.pop(name, None)
-        env.update(HOME=self.home, DEV_CONTAINER_ENGINE_NAME=self.name, DEV_CONTAINER_ENGINE_IMAGE=self.image)
+        env.update(
+            HOME=self.home,
+            DEV_CONTAINER_ENGINE_NAME=self.name,
+            DEV_CONTAINER_ENGINE_IMAGE=self.image,
+            DEV_CONTAINER_SSH_TARGET=self.ssh_target,
+        )
         env.update(extra)
         return env
 
@@ -153,6 +164,8 @@ class RealEngineCase(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             ssh_port = sock.getsockname()[1]
+        self.ssh_port = ssh_port
+        ssh_pub = self.ssh_key + ".pub"
         if self.bind_host_dirs:
             os.makedirs(self.state, exist_ok=True)
             result = self.script(
@@ -164,6 +177,8 @@ class RealEngineCase(unittest.TestCase):
                 self.state,
                 "--ssh-port",
                 f"127.0.0.1:{ssh_port}",
+                "--authorized-key",
+                ssh_pub,
             )
         else:
             result = self.script(
@@ -173,9 +188,29 @@ class RealEngineCase(unittest.TestCase):
                 self.projects,
                 "--ssh-port",
                 f"127.0.0.1:{ssh_port}",
+                "--authorized-key",
+                ssh_pub,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self._wait_until_ready()
+        ssh_user = self.inside("id", "-un", user=str(os.getuid())).stdout.strip()
+        ssh_cfg_dir = os.path.join(self.home, ".ssh")
+        os.makedirs(ssh_cfg_dir, mode=0o700, exist_ok=True)
+        write(
+            os.path.join(ssh_cfg_dir, "config"),
+            "\n".join([
+                f"Host {self.ssh_target}",
+                "  HostName 127.0.0.1",
+                f"  Port {ssh_port}",
+                f"  User {ssh_user}",
+                f"  IdentityFile {self.ssh_key}",
+                "  StrictHostKeyChecking no",
+                "  UserKnownHostsFile /dev/null",
+                "  BatchMode yes",
+                "",
+            ]),
+            mode=0o600,
+        )
 
     def _wait_until_ready(self, timeout=15.0):
         deadline = time.monotonic() + timeout

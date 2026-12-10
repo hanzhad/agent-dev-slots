@@ -1,72 +1,98 @@
 """The one `dev-container` command on PATH (scripts/dev-container-global) and the
 installer that puts it there (scripts/install-cli.sh). A project carries no
-launcher: the command finds the project from wherever it is run and forwards to
-the engine the way scripts/dev-container-thin does."""
+launcher: the command forwards to the engine over unified SSH the way
+scripts/dev-container-thin does, without requiring local project.env on client mirrors."""
 
 import os
 import subprocess
 import unittest
 
-from engine_stub import FAKE_DOCKER, FakeDockerCase, THIN, option_values
+from engine_stub import FakeSshCase, THIN
 from harness import REPO_ROOT
 
 GLOBAL = os.path.join(REPO_ROOT, "scripts", "dev-container-global")
 INSTALL = os.path.join(REPO_ROOT, "scripts", "install-cli.sh")
+INSTALL_PS1 = os.path.join(REPO_ROOT, "scripts", "install-cli.ps1")
 CLONE = os.path.realpath(REPO_ROOT)
 
-WSLPATH = r"""#!/bin/sh
-# Maps C:\work\<rest> to $FAKE_LINUX_ROOT/<rest>, as wslpath -u would for a mount.
-[ "${1:-}" = -u ] && shift
-[ -z "${FAKE_WSLPATH_FAIL:-}" ] || exit 1
-case $1 in
-  'C:\work'*)
-    rest=$(printf '%s' "${1#'C:\work'}" | tr '\134' '/')
-    printf '%s%s\n' "$FAKE_LINUX_ROOT" "$rest" ;;
-  *) printf '/mnt/other/%s\n' "$(printf '%s' "$1" | tr '\134' '/')" ;;
-esac
-"""
 
-NOT_A_PROJECT = "no project.env"
+def _install_global_ssh_stub(case, remote_projects="/remote/projects"):
+    dc_log = os.path.join(case.tmp, "remote-dc.log")
+    dc_env_log = os.path.join(case.tmp, "remote-dc.env")
+    cli_env_log = os.path.join(case.tmp, "cli.env")
+    remote_bin = os.path.join(case.tmp, "remote-bin")
+    os.makedirs(remote_bin, exist_ok=True)
+    dc_stub = os.path.join(remote_bin, "dev-container")
+    with open(dc_stub, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/bin/sh\n"
+            f'{{ echo "@@DC@@"; for a in "$@"; do printf \'%s\\n\' "$a"; done; }} >> "{dc_log}"\n'
+            f'env > "{dc_env_log}"\n'
+            f'env | grep "^DEV_CONTAINER_CLI_" > "{cli_env_log}" || true\n'
+            'exit "${FAKE_EXEC_RC:-0}"\n'
+        )
+    os.chmod(dc_stub, 0o755)
+
+    ssh_stub = (
+        "#!/bin/sh\n"
+        '{ echo "@@CALL@@"; for a in "$@"; do printf \'%s\\n\' "$a"; done; } >> "${FAKE_SSH_LOG:?}"\n'
+        'if [ "${FAKE_SSH_STATE:-running}" = "stopped" ]; then exit 255; fi\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    -t|-T|-N|-q|-v|-4|-6) shift ;;\n'
+        '    -o|-i|-p|-l|-L|-F|-W|-J) shift 2 ;;\n'
+        '    -o*|-i*|-p*|-l*|-L*|-F*) shift ;;\n'
+        '    --) shift; break ;;\n'
+        '    -*) shift ;;\n'
+        '    *) break ;;\n'
+        '  esac\n'
+        'done\n'
+        '[ "$#" -gt 0 ] && shift\n'
+        f'PATH="{remote_bin}:/usr/bin:/bin" DEV_CONTAINER_PROJECTS_ROOT="${{DEV_CONTAINER_PROJECTS_ROOT:-{remote_projects}}}" exec /bin/sh -c "$*"\n'
+    )
+    case._stub("ssh", ssh_stub)
+    return dc_log, dc_env_log, cli_env_log
 
 
-class ProjectsCase(FakeDockerCase):
+class ProjectsCase(FakeSshCase):
     def setUp(self):
         super().setUp()
         self.project = os.path.join(self.projects, "demo")
         self.nested = os.path.join(self.project, "src", "deep")
         os.makedirs(self.nested)
-        with open(os.path.join(self.project, "project.env"), "w", encoding="utf-8") as handle:
-            handle.write("SLOT_PROJECT_PREFIX=demo\n")
-        self.elsewhere = os.path.join(self.projects, "not-a-project")
-        os.makedirs(self.elsewhere)
+        self.mirror = os.path.join(self.projects, "mirror-without-project-env", "src")
+        os.makedirs(self.mirror)
         self.bindir = os.path.join(self.tmp, "bin")
-        self._stub("wslpath", WSLPATH)
-        # The fake docker also records the CLI facts it was started with: they go to the
-        # engine by name, so the values live in docker's own environment.
-        self._stub("docker", FAKE_DOCKER.replace(
-            "state=${FAKE_DOCKER_STATE:-running}",
-            'env | grep "^DEV_CONTAINER_CLI_" >> "${FAKE_DOCKER_LOG}.env" || true' + chr(10) + 'state=${FAKE_DOCKER_STATE:-running}', 1))
-        self.cli_env_log = self.docker_log + ".env"
+        self.dc_log, self.dc_env_log, self.cli_env_log = _install_global_ssh_stub(self)
 
     def command(self, *args, cwd, state="running", via=GLOBAL, **extra):
-        env = self.env(FAKE_DOCKER_STATE=state, FAKE_LINUX_ROOT=self.projects, **extra)
+        env = self.env(FAKE_SSH_STATE=state, **extra)
         return subprocess.run(
             [via, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
         )
 
-    def exec_call(self):
-        calls = self.calls_of("exec")
-        self.assertEqual(len(calls), 1, self.calls())
-        return calls[0]
+    def remote_argv(self):
+        if not os.path.isfile(self.dc_log):
+            return []
+        with open(self.dc_log, encoding="utf-8") as handle:
+            blocks = handle.read().split("@@DC@@\n")
+        calls = [b.splitlines() for b in blocks if b.strip()]
+        return calls[-1] if calls else []
 
-    def passed(self):
-        return option_values(self.exec_call(), "-e", "--env")
+    def remote_env(self):
+        if not os.path.isfile(self.dc_env_log):
+            return {}
+        out = {}
+        with open(self.dc_env_log, encoding="utf-8") as handle:
+            for line in handle:
+                if "=" in line:
+                    k, _, v = line.rstrip("\n").partition("=")
+                    out[k] = v
+        return out
 
     def caller_pwd(self):
-        values = [e for e in self.passed() if e.startswith("DEV_CONTAINER_CALLER_PWD=")]
-        self.assertEqual(len(values), 1, self.passed())
-        return values[0].split("=", 1)[1]
+        return self.remote_env().get("DEV_CONTAINER_CALLER_PWD", "")
 
     def install_into(self, directory=None, **extra):
         directory = directory or self.bindir
@@ -82,107 +108,71 @@ class GlobalCommand(ProjectsCase):
     def test_from_the_project_root_it_forwards_the_arguments_as_written(self):
         result = self.command("acquire", "--for", "x y", "--as", "", cwd=self.project)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.exec_call()[-6:], ["dev-container", "acquire", "--for", "x y", "--as", ""])
-        self.assertEqual(self.caller_pwd(), self.project)
+        self.assertEqual(self.remote_argv(), ["acquire", "--for", "x y", "--as", ""])
+        self.assertEqual(self.caller_pwd(), "/remote/projects/demo")
 
-    def test_from_a_nested_directory_it_finds_the_project_and_passes_that_directory(self):
-        result = self.command("list", cwd=self.nested)
+    def test_from_a_nested_directory_it_maps_checkout_without_requiring_local_project_env(self):
+        result = self.command("list", cwd=self.mirror)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
+        self.assertEqual(self.caller_pwd(), "/remote/projects/mirror-without-project-env/src")
 
-    def test_outside_any_project_a_project_verb_is_refused_with_the_way_forward(self):
-        result = self.command("run", "slot-1", "--", "ls", cwd=self.elsewhere)
-        text = result.stderr.decode()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("project.env", text)
-        self.assertIn(self.elsewhere, text)
-        self.assertIn("dev-container adopt", text)
-        self.assertEqual(self.calls_of("exec"), [])
-
-    def test_verbs_that_name_no_project_pass_through_outside_one(self):
-        for args in (("adopt",), ("status", "--json"), ("doctor",), ("migrate-names", "--dry-run"),
-                     ("acquire", "--for", "x"), ("reap", "--all"), ("run", "--help"), ("--help",)):
+    def test_project_verbs_forward_over_ssh_without_local_project_env(self):
+        for args in (("run", "slot-1", "--", "ls"), ("list",), ("expose", "--help"), ("status", "--json"), ("doctor",)):
             with self.subTest(args=args):
-                if os.path.exists(self.docker_log):
-                    os.remove(self.docker_log)
-                result = self.command(*args, cwd=self.elsewhere)
+                if os.path.exists(self.ssh_log):
+                    os.remove(self.ssh_log)
+                result = self.command(*args, cwd=self.mirror)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
-                self.assertEqual(self.caller_pwd(), self.elsewhere)
+                self.assertEqual(self.caller_pwd(), "/remote/projects/mirror-without-project-env/src")
 
     def test_the_engines_exit_code_is_the_commands(self):
         self.assertEqual(self.command("list", cwd=self.nested, FAKE_EXEC_RC="7").returncode, 7)
 
     def test_the_engine_is_told_the_command_is_called_dev_container(self):
         self.command("list", cwd=self.nested)
-        self.assertIn("DEV_CONTAINER_CALLER=dev-container", self.passed())
+        self.assertEqual(self.remote_env().get("DEV_CONTAINER_CALLER"), "dev-container")
 
-    def test_a_stopped_engine_is_refused_by_the_thin_with_the_command_that_starts_it(self):
+    def test_a_stopped_engine_is_refused_with_ssh_target_hint(self):
         result = self.command("list", cwd=self.nested, state="stopped")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("docker start dev-container", result.stderr.decode())
+        self.assertIn("dev-engine", result.stderr.decode())
 
-    def test_it_needs_docker_and_sh_only(self):
+    def test_it_needs_ssh_and_sh_only_without_docker_or_wsl(self):
         self.command("list", cwd=self.nested)
-        self.command("run", "slot-1", "--", "ls", cwd=self.elsewhere)
+        self.command("run", "slot-1", "--", "ls", cwd=self.mirror)
         self.assertEqual(self.forbidden_calls(), [])
 
     def test_through_the_installed_link_it_finds_its_engine_clone_and_works_the_same(self):
         link = self.install_into()
         result = self.command("list", cwd=self.nested, via=link)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
-        self.assertIn("DEV_CONTAINER_CALLER=dev-container", self.passed())
+        self.assertEqual(self.caller_pwd(), "/remote/projects/demo/src/deep")
+        self.assertEqual(self.remote_env().get("DEV_CONTAINER_CALLER"), "dev-container")
 
-    def test_it_is_a_posix_sh_script(self):
+    def test_it_is_a_posix_sh_script_without_wslpath(self):
         self.assertTrue(os.path.isfile(GLOBAL), "scripts/dev-container-global does not exist")
         with open(GLOBAL, encoding="utf-8") as handle:
             text = handle.read()
         self.assertEqual(text.splitlines()[0], "#!/bin/sh")
         for bashism in ("[[ ", "<<<", "function ", "=(", "readlink -f", "local "):
             self.assertNotIn(bashism, text)
+        for removed in ("wslpath", "wsl.exe", "docker "):
+            self.assertNotIn(removed, text)
         self.assertTrue(os.access(GLOBAL, os.X_OK), "scripts/dev-container-global is not executable")
 
 
 class WindowsShim(ProjectsCase):
-    """The shim hands the Windows directory over in DEV_CONTAINER_WINDOWS_CWD; the
-    command maps it with wslpath when it is inside a project."""
+    """WSL-free Windows runtime in scripts/install-cli.ps1."""
 
-    def windows(self, *args, win, cwd, **extra):
-        return self.command(*args, cwd=cwd, DEV_CONTAINER_WINDOWS_CWD=win, **extra)
-
-    def test_a_windows_directory_inside_a_project_is_mapped_and_used(self):
-        result = self.windows("list", win=r"C:\work\demo\src\deep", cwd=self.elsewhere)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
-
-    def test_a_windows_directory_outside_any_project_leaves_the_working_directory_alone(self):
-        result = self.windows("list", win=r"C:\work\not-a-project", cwd=self.nested)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
-
-    def test_a_directory_that_does_not_exist_after_mapping_is_ignored(self):
-        result = self.windows("list", win=r"C:\work\demo\gone", cwd=self.nested)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
-
-    def test_a_wslpath_that_fails_is_ignored(self):
-        result = self.windows("list", win=r"C:\work\demo", cwd=self.nested, FAKE_WSLPATH_FAIL="1")
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(self.caller_pwd(), self.nested)
-
-    def test_with_no_project_either_way_the_refusal_names_the_windows_directory(self):
-        result = self.windows("run", "slot-1", "--", "ls", win=r"C:\work\not-a-project", cwd=self.elsewhere)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(r"C:\work\not-a-project", result.stderr.decode())
-        self.assertEqual(self.calls_of("exec"), [])
-
-    def test_the_shim_script_hands_the_directory_over_and_calls_the_linux_command(self):
-        with open(os.path.join(REPO_ROOT, "scripts", "install-cli.ps1"), encoding="utf-8") as handle:
+    def test_install_ps1_is_wsl_free_and_targets_ssh_runtime(self):
+        with open(INSTALL_PS1, encoding="utf-8") as handle:
             text = handle.read()
-        self.assertIn("DEV_CONTAINER_WINDOWS_CWD", text)
-        self.assertIn("WSLENV", text)
-        self.assertIn("wsl.exe", text)
-        self.assertIn("dev-container-global", text)
+        for removed in ("wsl.exe", "WSLENV", "wslpath"):
+            self.assertNotIn(removed, text)
+        self.assertIn("DEV_CONTAINER_SSH_TARGET", text)
+        self.assertIn("sh.exe", text)
+        for verb in ("sync-project", "put", "get", "expose"):
+            self.assertIn(verb, text)
 
 
 class CliFactsForDoctor(ProjectsCase):
@@ -191,6 +181,8 @@ class CliFactsForDoctor(ProjectsCase):
     def facts(self, **extra):
         result = self.command("doctor", cwd=self.nested, **extra)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+        if not os.path.isfile(self.cli_env_log):
+            return {}
         with open(self.cli_env_log, encoding="utf-8") as handle:
             return dict(line.rstrip().split("=", 1) for line in handle if "=" in line)
 
@@ -224,7 +216,7 @@ class CliFactsForDoctor(ProjectsCase):
         self.assertEqual(facts["DEV_CONTAINER_CLI_CLONE"], CLONE)
 
     def test_adopt_gets_the_facts_too_so_it_can_say_how_to_install_the_command(self):
-        result = self.command("adopt", cwd=self.elsewhere)
+        result = self.command("adopt", cwd=self.mirror)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         with open(self.cli_env_log, encoding="utf-8") as handle:
             facts = dict(line.rstrip().split("=", 1) for line in handle if "=" in line)
@@ -233,7 +225,7 @@ class CliFactsForDoctor(ProjectsCase):
 
     def test_other_verbs_carry_no_such_facts(self):
         self.command("list", cwd=self.nested)
-        self.assertFalse([e for e in self.passed() if e.startswith("DEV_CONTAINER_CLI_")], self.passed())
+        self.assertFalse([k for k in self.remote_env() if k.startswith("DEV_CONTAINER_CLI_")])
 
     def _stub_in(self, directory, name, body):
         path = os.path.join(directory, name)
@@ -242,28 +234,36 @@ class CliFactsForDoctor(ProjectsCase):
         os.chmod(path, 0o755)
 
 
-class ThinForwardsWhatTheCommandSets(FakeDockerCase):
+class ThinForwardsWhatTheCommandSets(FakeSshCase):
     def setUp(self):
         super().setUp()
         self.cwd = os.path.join(self.projects, "demo")
         os.makedirs(self.cwd)
+        self.dc_log, self.dc_env_log, _ = _install_global_ssh_stub(self)
 
     def thin(self, **extra):
         env = self.env(PWD=self.cwd, **extra)
         result = self.sh(THIN, "doctor", cwd=self.cwd, env=env)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        return option_values(self.calls_of("exec")[0], "-e", "--env")
+        out = {}
+        with open(self.dc_env_log, encoding="utf-8") as handle:
+            for line in handle:
+                if "=" in line:
+                    k, _, v = line.rstrip("\n").partition("=")
+                    out[k] = v
+        return out
 
     def test_a_caller_name_set_by_the_command_is_the_one_the_engine_gets(self):
-        self.assertIn("DEV_CONTAINER_CALLER=dev-container", self.thin(DEV_CONTAINER_CALLER="dev-container"))
+        self.assertEqual(self.thin(DEV_CONTAINER_CALLER="dev-container").get("DEV_CONTAINER_CALLER"), "dev-container")
 
     def test_the_cli_facts_are_passed_by_name_when_set_and_not_invented_when_not(self):
         passed = self.thin(DEV_CONTAINER_CLI_STATE="path", DEV_CONTAINER_CLI_CLONE="/x")
-        self.assertIn("DEV_CONTAINER_CLI_STATE", passed)
-        self.assertIn("DEV_CONTAINER_CLI_CLONE", passed)
+        self.assertEqual(passed.get("DEV_CONTAINER_CLI_STATE"), "path")
+        self.assertEqual(passed.get("DEV_CONTAINER_CLI_CLONE"), "/x")
         self.assertNotIn("DEV_CONTAINER_CLI_FOUND", passed)
-        os.remove(self.docker_log)
-        self.assertFalse([e for e in self.thin() if e.startswith("DEV_CONTAINER_CLI_")])
+        os.remove(self.ssh_log)
+        os.remove(self.dc_env_log)
+        self.assertFalse([k for k in self.thin() if k.startswith("DEV_CONTAINER_CLI_")])
 
 
 class InstallCli(ProjectsCase):

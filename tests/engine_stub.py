@@ -52,6 +52,83 @@ exit 99
 
 # Tools the installer and the thin must not need: the host has docker and sh.
 FORBIDDEN_TOOLS = ("jq", "git", "bash", "perl", "python3", "yq")
+SSH_FORBIDDEN_TOOLS = ("docker", "wsl.exe", "wslpath", "jq", "bash", "perl", "python3", "yq")
+
+# Fake ssh for client CLI tests: logs every invocation's argv to FAKE_SSH_LOG,
+# supports FAKE_SSH_STATE=stopped (exit 255), FAKE_SSH_RC, FAKE_STDOUT_FILE,
+# FAKE_SSH_STDERR, and FAKE_SSH_PROBE_SCRIPT.
+FAKE_SSH = """#!/bin/sh
+{ echo "@@CALL@@"; for a in "$@"; do printf '%s\\n' "$a"; done; } >> "${FAKE_SSH_LOG:?}"
+state=${FAKE_SSH_STATE:-running}
+if [ "$state" = "stopped" ]; then
+  [ -n "${FAKE_SSH_STDERR:-}" ] && printf '%s\\n' "$FAKE_SSH_STDERR" >&2
+  exit 255
+fi
+if [ -n "${FAKE_SSH_PROBE_SCRIPT:-}" ]; then
+  /bin/sh -c "$FAKE_SSH_PROBE_SCRIPT"
+fi
+rc=${FAKE_SSH_RC:-0}
+if [ "$rc" = "0" ] && [ -n "${FAKE_STDOUT_FILE:-}" ]; then
+  cat "$FAKE_STDOUT_FILE"
+fi
+if [ -n "${FAKE_SSH_STDERR:-}" ]; then
+  printf '%s\\n' "$FAKE_SSH_STDERR" >&2
+fi
+exit "$rc"
+"""
+
+
+class FakeSshCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ssh-stub-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.fake_bin = os.path.join(self.tmp, "fake-bin")
+        os.makedirs(self.fake_bin)
+        self.ssh_log = os.path.join(self.tmp, "ssh.log")
+        self.forbidden_log = os.path.join(self.tmp, "forbidden.log")
+        self._stub("ssh", FAKE_SSH)
+        for tool in SSH_FORBIDDEN_TOOLS:
+            self._stub(tool, FORBIDDEN_STUB)
+        self.home = os.path.join(self.tmp, "home")
+        self.projects = os.path.join(self.tmp, "projects")
+        os.makedirs(self.home)
+        os.makedirs(self.projects)
+
+    def _stub(self, name, body):
+        path = os.path.join(self.fake_bin, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    def env(self, **extra):
+        env = {
+            "PATH": self.fake_bin + os.pathsep + "/usr/bin" + os.pathsep + "/bin",
+            "HOME": self.home,
+            "FAKE_SSH_LOG": self.ssh_log,
+            "FAKE_FORBIDDEN_LOG": self.forbidden_log,
+        }
+        env.update(extra)
+        return env
+
+    def sh(self, script, *args, cwd=None, env=None, stdin=subprocess.DEVNULL):
+        return subprocess.run(
+            ["/bin/sh", script, *args],
+            cwd=cwd or self.tmp, env=env if env is not None else self.env(),
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+
+    def ssh_calls(self):
+        if not os.path.isfile(self.ssh_log):
+            return []
+        with open(self.ssh_log, encoding="utf-8") as handle:
+            blocks = handle.read().split(SEP + "\n")
+        return [block.splitlines() for block in blocks if block.strip()]
+
+    def forbidden_calls(self):
+        if not os.path.isfile(self.forbidden_log):
+            return []
+        with open(self.forbidden_log, encoding="utf-8") as handle:
+            return handle.read().splitlines()
 
 
 class FakeDockerCase(unittest.TestCase):

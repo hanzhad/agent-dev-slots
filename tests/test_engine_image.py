@@ -12,7 +12,7 @@ ENTRYPOINT = os.path.join(REPO_ROOT, "image", "engine-box-entrypoint.sh")
 # What the engine needs at run time, by the package that carries it.
 REQUIRED = {
     "bash", "coreutils", "git", "jq", "docker-cli", "docker-cli-compose",
-    "docker-cli-buildx", "openssh-keygen", "openssh-server", "openssh-client",
+    "docker-cli-buildx", "openssh-keygen", "openssh-server", "openssh-client-default",
     "openssl", "curl", "tar", "tini", "github-cli", "perl", "python3",
     "ripgrep", "su-exec", "util-linux",
 }

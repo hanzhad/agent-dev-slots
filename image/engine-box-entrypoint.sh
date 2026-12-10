@@ -103,6 +103,7 @@ chmod 0755 /var/empty
 
 cat >/etc/ssh/sshd_config.d/engine-box.conf <<EOF
 Port 2222
+PidFile /run/sshd/sshd.pid
 HostKey $host_key
 PubkeyAuthentication yes
 PasswordAuthentication no
@@ -175,7 +176,9 @@ if [ $# -gt 0 ] && [ "$*" != "dev-container schedule run" ]; then
   exec su-exec "$ENGINE_USER" "$@"
 fi
 
-/usr/sbin/sshd -D -e &
+git config --system --add safe.directory '*'
+
+/usr/sbin/sshd -D -e -f /etc/ssh/sshd_config.d/engine-box.conf &
 sshd_pid=$!
 
 su-exec "$ENGINE_USER" dev-container schedule run &

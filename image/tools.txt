@@ -9,7 +9,7 @@ docker-cli-compose  # docker compose, for the slot stacks
 docker-cli-buildx   # BuildKit builder for docker compose build
 openssh-keygen      # lease keys
 openssh-server      # sshd for the self-contained engine box
-openssh-client      # ssh client for remote/helper operations
+openssh-client-default  # ssh client for remote/helper operations
 openssl             # signing for the project's own key files
 curl                # HTTP calls the engine makes
 tar                 # moving files into and out of slots

@@ -176,6 +176,7 @@ class ThinAgainstARealEngine(RealEngineCase):
         command = printed[0][printed[0].index("docker start"):].strip()
         started = subprocess.run(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(started.returncode, 0, started.stderr)
+        self._wait_until_ready()
         again = self.thin(cwd=self.tmp)
         self.assertIn("Usage:", again.stderr)
 
@@ -552,6 +553,16 @@ class EngineSshdBox(RealEngineCase):
             "--authorized-key", self.pub_key,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self._wait_until_ready()
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", self.ssh_port), timeout=1.0):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"sshd did not listen on 127.0.0.1:{self.ssh_port} within 15s")
+                time.sleep(0.1)
 
     def ssh(self, *cmd, input_text=None, check=False):
         args = [
@@ -593,9 +604,9 @@ class EngineSshdBox(RealEngineCase):
         self.assertLess(path_line[0].index("/usr/local/bin"), path_line[0].index(".local/bin"))
 
         host_dir = os.path.join(self.state, "ssh-host")
-        self.assertEqual(self.inside("stat", "-c", "%a:%u:%g", host_dir).stdout.strip(), "700:0:0")
+        self.assertEqual(self.inside("stat", "-c", "%a:%u:%g", host_dir, user="0").stdout.strip(), "700:0:0")
         self.assertEqual(
-            self.inside("stat", "-c", "%a:%u:%g", os.path.join(host_dir, "ssh_host_ed25519_key")).stdout.strip(),
+            self.inside("stat", "-c", "%a:%u:%g", os.path.join(host_dir, "ssh_host_ed25519_key"), user="0").stdout.strip(),
             "600:0:0",
         )
 
@@ -615,9 +626,13 @@ class EngineSshdBox(RealEngineCase):
         self.assertEqual(res.stdout.strip(), "helper-ok")
 
     def test_killing_sshd_exits_engine_container_nonzero(self):
-        self.inside("pkill", "-9", "sshd")
-        wait_res = docker("wait", self.name, check=False)
-        self.assertNotEqual(wait_res.stdout.strip(), "0")
+        wait_proc = subprocess.Popen(
+            ["docker", "wait", self.name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.inside("pkill", "-9", "sshd", user="0", check=False)
+        out, err = wait_proc.communicate(timeout=30)
+        self.assertNotEqual(out.strip(), "0", err)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,9 @@
 #!/bin/sh
-# Starts and removes the container the engine runs in. Needs docker and sh, nothing else.
+# Starts and removes the self-contained SSH container box the engine runs in.
+# Needs docker and sh, nothing else.
 #
-#   scripts/engine install [--projects-root DIR]   build the image, start the container
-#   scripts/engine uninstall                       remove the container; state and images stay
-#
-# The container sees three directories at the same absolute path as on the host
-# (state, the projects root, machine-limits read-only), plus the docker socket.
-# That socket is root on this machine; nothing else is added.
+#   scripts/engine install [options]   build the image, start the container
+#   scripts/engine uninstall           remove the container; state, volumes and images stay
 set -eu
 
 name=${DEV_CONTAINER_ENGINE_NAME:-dev-container}
@@ -19,7 +16,7 @@ die() {
 }
 
 usage() {
-  echo "Usage: $0 install [--projects-root DIR] | uninstall" >&2
+  echo "Usage: $0 install [--projects-root DIR] [--projects-volume VOL] [--state-volume VOL] [--home-volume VOL] [--projects-bind HOST_DIR] [--ssh-port [BIND_IP:]PORT] [--authorized-key FILE|-] | uninstall" >&2
   exit 1
 }
 
@@ -27,28 +24,91 @@ absolute_dir() {
   (cd -P "$1" 2>/dev/null && pwd -P)
 }
 
+need_arg() {
+  [ "$1" -ge 2 ] || die "$2 needs a value"
+}
+
 install_engine() {
-  root=${DEV_CONTAINER_PROJECTS_ROOT:-}
+  [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] || die "HOME must be an absolute path."
+
+  root=${DEV_CONTAINER_PROJECTS_ROOT:-$HOME/Projects}
+  projects_mode=volume
+  projects_vol=${name}-projects
+  state_vol=${name}-state
+  home_vol=${name}-home
+  ssh_spec=127.0.0.1:2222
+  auth_key=
+
   while [ $# -gt 0 ]; do
     case $1 in
       --projects-root)
-        [ $# -ge 2 ] || die "--projects-root needs a directory"
-        root=$2
-        shift 2 ;;
+        need_arg $# "$1"; root=$2; shift 2 ;;
       --projects-root=*)
-        root=${1#--projects-root=}
-        shift ;;
+        root=${1#--projects-root=}; shift ;;
+      --projects-volume)
+        need_arg $# "$1"; projects_vol=$2; shift 2 ;;
+      --projects-volume=*)
+        projects_vol=${1#--projects-volume=}; shift ;;
+      --state-volume)
+        need_arg $# "$1"; state_vol=$2; shift 2 ;;
+      --state-volume=*)
+        state_vol=${1#--state-volume=}; shift ;;
+      --home-volume)
+        need_arg $# "$1"; home_vol=$2; shift 2 ;;
+      --home-volume=*)
+        home_vol=${1#--home-volume=}; shift ;;
+      --projects-bind)
+        need_arg $# "$1"; projects_mode=bind; root=$2; shift 2 ;;
+      --projects-bind=*)
+        projects_mode=bind; root=${1#--projects-bind=}; shift ;;
+      --ssh-port)
+        need_arg $# "$1"; ssh_spec=$2; shift 2 ;;
+      --ssh-port=*)
+        ssh_spec=${1#--ssh-port=}; shift ;;
+      --authorized-key)
+        need_arg $# "$1"; auth_key=$2; shift 2 ;;
+      --authorized-key=*)
+        auth_key=${1#--authorized-key=}; shift ;;
       *) usage ;;
     esac
   done
-  [ -n "$root" ] || die "install needs --projects-root DIR: the one directory that holds your checkouts, the only place the engine can see."
-  [ -d "$root" ] || die "the projects-root '$root' is not a directory."
-  root=$(absolute_dir "$root")
 
-  [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] || die "HOME must be an absolute path."
+  if [ "$projects_mode" = "bind" ]; then
+    [ -n "$root" ] || die "--projects-bind needs a directory."
+    [ -d "$root" ] || die "the projects-bind '$root' is not a directory."
+    root=$(absolute_dir "$root")
+  else
+    [ -n "$root" ] || die "--projects-root needs a path."
+    [ "${root#/}" != "$root" ] || die "--projects-root must be an absolute path."
+    if [ -d "$root" ]; then
+      root=$(absolute_dir "$root")
+    fi
+  fi
+
+  case $ssh_spec in
+    *:*)
+      ssh_bind=${ssh_spec%:*}
+      ssh_port=${ssh_spec##*:}
+      [ -n "$ssh_bind" ] || ssh_bind=127.0.0.1
+      ;;
+    *)
+      ssh_bind=127.0.0.1
+      ssh_port=$ssh_spec
+      ;;
+  esac
+  case $ssh_port in
+    ''|*[!0-9]*) die "invalid --ssh-port '$ssh_spec': port must be 1..65535." ;;
+  esac
+  [ "$ssh_port" -ge 1 ] && [ "$ssh_port" -le 65535 ] || die "invalid --ssh-port '$ssh_spec': port must be 1..65535."
+
+  if [ -n "$auth_key" ] && [ "$auth_key" != "-" ]; then
+    [ -f "$auth_key" ] || die "authorized-key file '$auth_key' does not exist."
+  fi
+
   state=${DEV_CONTAINER_HOME:-$HOME/.dev-containers}
-  mkdir -p "$state"
-  state=$(absolute_dir "$state")
+  if [ -d "$state" ]; then
+    state=$(absolute_dir "$state")
+  fi
   uid=$(id -u)
   gid=$(id -g)
   user=$(id -un)
@@ -62,30 +122,45 @@ install_engine() {
     ''|*[!0-9]*) die "could not read the group of $socket (got '$socket_gid')." ;;
   esac
 
-  # ssh-keygen refuses to run as a uid with no passwd entry.
-  passwd=$state/passwd
-  {
-    [ "$uid" = 0 ] || echo "root:x:0:0:root:/root:/bin/sh"
-    echo "$user:x:$uid:$gid:$user:$HOME:/bin/sh"
-  } > "$passwd"
+  if [ -n "$auth_key" ]; then
+    seed_cmd='mkdir -p "$1/ssh" && chmod 700 "$1/ssh" && cat > "$1/ssh/authorized_keys" && chmod 600 "$1/ssh/authorized_keys"'
+    if [ "$auth_key" = "-" ]; then
+      docker run --rm -i -v "$state_vol:$state" --entrypoint sh "$image" -c "$seed_cmd" sh "$state"
+    else
+      docker run --rm -i -v "$state_vol:$state" --entrypoint sh "$image" -c "$seed_cmd" sh "$state" <"$auth_key"
+    fi
+  fi
 
   limits=$HOME/.config/machine-limits
   limits_mount=
   [ -d "$limits" ] && limits_mount=$limits
 
-  # A reinstall replaces the container; everything it keeps is in state.
+  # A reinstall replaces the container; everything it keeps is in the named volumes.
   docker rm -f "$name" >/dev/null 2>&1 || true
 
   set -- run -d --name "$name" --restart unless-stopped \
     --label com.docker.compose.project=0-engine \
     --label com.docker.compose.service=engine \
-    --user "$uid:$gid" --group-add "$socket_gid" \
-    -e "HOME=$HOME" -e "DEV_CONTAINER_HOME=$state" -e "DEV_CONTAINER_PROJECTS_ROOT=$root" \
+    -p "$ssh_bind:$ssh_port:2222" \
+    -e "ENGINE_USER=$user" \
+    -e "ENGINE_UID=$uid" \
+    -e "ENGINE_GID=$gid" \
+    -e "ENGINE_HOME=$HOME" \
+    -e "DOCKER_SOCK_GID=$socket_gid" \
+    -e "HOME=$HOME" \
+    -e "DEV_CONTAINER_HOME=$state" \
+    -e "DEV_CONTAINER_PROJECTS_ROOT=$root" \
+    -e "DEV_CONTAINER_PROJECTS_MODE=$projects_mode" \
     -e "DEV_CONTAINER_ENGINE_IMAGE=$image" \
-    --tmpfs "$HOME:uid=$uid,gid=$gid,mode=0700,size=64m" \
     --tmpfs "/run/dev-container:uid=$uid,gid=$gid,mode=0700,noexec,nosuid,nodev,size=16m" \
-    -v "$state:$state" -v "$root:$root" \
-    -v "$socket:$socket" -v "$passwd:/etc/passwd:ro"
+    -v "$state_vol:$state" \
+    -v "$home_vol:$HOME" \
+    -v "$socket:$socket"
+  if [ "$projects_mode" = "volume" ]; then
+    set -- "$@" -e "DEV_CONTAINER_PROJECTS_VOLUME=$projects_vol" -v "$projects_vol:$root"
+  else
+    set -- "$@" -v "$root:$root"
+  fi
   if [ -n "$limits_mount" ]; then
     set -- "$@" -v "$limits_mount:$limits_mount:ro"
   fi
@@ -94,7 +169,7 @@ install_engine() {
     [ -z "$val" ] || set -- "$@" -e "$var=$val"
   done
   docker "$@" "$image" >/dev/null
-  echo "engine: '$name' is running (image $image); projects root $root, state $state."
+  echo "engine: '$name' is running (image $image); projects root $root ($projects_mode), state $state, ssh $ssh_bind:$ssh_port."
 }
 
 uninstall_engine() {

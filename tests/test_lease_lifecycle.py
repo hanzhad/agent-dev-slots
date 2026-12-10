@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -981,6 +982,116 @@ class LeaseStateSignature(DevContainerTestCase):
         os.remove(limits)
         sig_no_limits = self._signature()
         self.assertNotEqual(sig_no_limits, sig_base)
+
+
+class LeaseCheck(DevContainerTestCase):
+    """Repo-less `dev-container lease-check` verifies slot leases without outside_root."""
+
+    def lease_check(self, *args, **extra):
+        env = self.harness._env(None)
+        env.pop("DEV_CONTAINER_CALLER_PWD", None)
+        env.update(extra)
+        return subprocess.run(
+            ["bash", self.harness.script, "lease-check", *args],
+            cwd=self.harness.tmp, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+
+    def acquire_for_session(self, session_id="sess-42"):
+        self.harness.build_fixture_repo(with_parent_env=ENV_WITH_IDENTITY)
+        taken = self.harness.run("acquire", "--for", "worker", "--as", f"Worker [{session_id}]")
+        self.assertEqual(taken.returncode, 0, taken.stderr.decode())
+        name = self.harness.acquired_slot_name(taken)
+        with open(self.harness.lease_path(name), encoding="utf-8") as handle:
+            lease = json.load(handle)
+        with open(self.harness.lease_token_path(name), encoding="utf-8") as handle:
+            token = handle.read().strip()
+        sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return name, lease, sha
+
+    def test_lease_check_succeeds_repoless_and_strips_local_session_prefix(self):
+        name, lease, sha = self.acquire_for_session("sess-42")
+        self.assertEqual(lease["lease_token_sha256"], sha)
+        repo = self.harness.fixture_repo
+
+        for sess in ("sess-42", "local_sess-42"):
+            res = self.lease_check(name, "--project-root", repo, "--session", sess, "--token-sha256", sha)
+            self.assertEqual(res.returncode, 0, f"{sess}: {res.stderr.decode()}")
+
+        # Also works without --token-sha256
+        res_no_sha = self.lease_check(name, "--project-root", repo, "--session", "sess-42")
+        self.assertEqual(res_no_sha.returncode, 0, res_no_sha.stderr.decode())
+
+    def test_lease_check_normalizes_client_workspace_paths_and_worktrees(self):
+        name, _, sha = self.acquire_for_session("sess-99")
+        repo_base = os.path.basename(self.harness.fixture_repo)
+
+        # Client workspace paths whose basename matches $DEV_CONTAINER_PROJECTS_ROOT/<repo>
+        for client_path in (
+            f"~/Projects/{repo_base}",
+            f"/workspaces/{repo_base}",
+            f"C:/work/{repo_base}",
+        ):
+            with self.subTest(client_path=client_path):
+                res = self.lease_check(name, "--project-root", client_path, "--session", "sess-99", "--token-sha256", sha)
+                self.assertEqual(res.returncode, 0, res.stderr.decode())
+
+        # Linked worktree under fixture_repo resolved via git rev-parse --git-common-dir
+        worktree = os.path.join(self.harness.tmp, "wt-check")
+        subprocess.run(
+            [self.harness.real_git_bin, "-C", self.harness.fixture_repo, "worktree", "add", "-q", "-b", "wt-lc", worktree],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        res_wt = self.lease_check(name, "--project-root", worktree, "--session", "sess-99", "--token-sha256", sha)
+        self.assertEqual(res_wt.returncode, 0, res_wt.stderr.decode())
+
+    def test_lease_check_rejects_missing_args_wrong_session_bad_sha_and_wrong_repo(self):
+        name, _, sha = self.acquire_for_session("sess-42")
+        repo = self.harness.fixture_repo
+
+        bad_cases = [
+            (),
+            (name,),
+            (name, "--project-root", repo),
+            (name, "--session", "sess-42"),
+            (name, "--project-root", repo, "--session", "wrong-session", "--token-sha256", sha),
+            (name, "--project-root", repo, "--session", "sess-42", "--token-sha256", "0" * 64),
+            (name, "--project-root", "/workspaces/no-such-repo", "--session", "sess-42"),
+            (name, "--project-root", repo, "--session", "sess-42", "--unknown-flag"),
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                res = self.lease_check(*args)
+                self.assertNotEqual(res.returncode, 0, res.stdout.decode())
+
+    def test_lease_check_rejects_pending_setup_reservation_without_token_file(self):
+        name, _, _ = self.acquire_for_session("sess-42")
+        os.remove(self.harness.lease_token_path(name))
+        lease_file = self.harness.lease_path(name)
+        with open(lease_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+        data["setup"] = "creating"
+        with open(lease_file, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+        res = self.lease_check(name, "--project-root", self.harness.fixture_repo, "--session", "sess-42")
+        self.assertNotEqual(res.returncode, 0, res.stdout.decode())
+
+    def test_lease_check_rejects_expired_idle_lease(self):
+        os.makedirs(self.harness.state_dir, exist_ok=True)
+        with open(os.path.join(self.harness.state_dir, "limits.json"), "w", encoding="utf-8") as handle:
+            json.dump({"idle_limit": 60}, handle)
+        name, _, sha = self.acquire_for_session("sess-42")
+        lease_file = self.harness.lease_path(name)
+        with open(lease_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+        data["since"] = int(time.time()) - 3600
+        data["last_active"] = int(time.time()) - 3600
+        with open(lease_file, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+        res = self.lease_check(name, "--project-root", self.harness.fixture_repo, "--session", "sess-42", "--token-sha256", sha)
+        self.assertNotEqual(res.returncode, 0, res.stdout.decode())
 
 
 if __name__ == "__main__":

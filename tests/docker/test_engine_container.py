@@ -1,9 +1,11 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import unittest
 
 from dockerkit import ENGINE, REPO_ROOT, THIN, RealEngineCase, docker, needs_docker, write
 
@@ -71,19 +73,22 @@ def put(path, text):
 
 @needs_docker
 class EngineContainer(RealEngineCase):
-    def test_it_runs_as_the_host_user_with_a_passwd_entry(self):
-        self.assertEqual(self.inside("id", "-u").stdout.strip(), str(os.getuid()))
-        named = self.inside("id", "-un", check=False)
+    def test_it_registers_the_host_user_with_a_passwd_entry(self):
+        uid = str(os.getuid())
+        self.assertEqual(self.inside("id", "-u", user=uid).stdout.strip(), uid)
+        named = self.inside("id", "-un", user=uid, check=False)
         self.assertEqual(named.returncode, 0, named.stderr)
         key = os.path.join(self.home, "k")
-        made = self.inside("ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", key, check=False)
+        made = self.inside("ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", key, user=uid, check=False)
         self.assertEqual(made.returncode, 0, made.stderr)
 
-    def test_home_is_a_tmpfs_at_the_host_path_and_holds_no_ssh_directory(self):
-        self.assertEqual(self.inside("sh", "-c", "echo $HOME").stdout.strip(), self.home)
-        mounts = self.inside("cat", "/proc/mounts").stdout
-        self.assertRegex(mounts, "(?m)^\S+ " + re.escape(self.home) + " tmpfs ")
-        self.assertEqual(self.inside("test", "-e", self.home + "/.ssh", check=False).returncode, 1)
+    def test_home_is_a_named_volume_at_the_host_path_with_ssh_environment(self):
+        uid = str(os.getuid())
+        self.assertEqual(self.inside("sh", "-c", "echo $HOME", user=uid).stdout.strip(), self.home)
+        vol_mounts = [m for m in self.inspect()["Mounts"] if m["Destination"] == self.home]
+        self.assertEqual(len(vol_mounts), 1, vol_mounts)
+        self.assertEqual(vol_mounts[0]["Type"], "volume")
+        self.assertEqual(self.inside("test", "-f", self.home + "/.ssh/environment", user=uid, check=False).returncode, 0)
 
     def test_run_dev_container_is_a_private_noexec_tmpfs(self):
         self.assertEqual(self.inside("stat", "-c", "%a", "/run/dev-container").stdout.strip(), "700")
@@ -126,12 +131,11 @@ class EngineContainer(RealEngineCase):
         self.assertFalse(host.get("Devices"))
         self.assertFalse(host.get("SecurityOpt"))
         self.assertEqual(host["RestartPolicy"]["Name"], "unless-stopped")
-        self.assertEqual(info["Config"]["User"].split(":")[0], str(os.getuid()))
         sources = {m["Source"] for m in info["Mounts"] if m["Type"] == "bind"}
-        allowed = {self.state, self.projects, self.limits, SOCKET, os.path.join(self.state, "passwd")}
+        allowed = {self.state, self.projects, self.limits, SOCKET}
         self.assertEqual(sources - allowed, set())
         self.assertIn(SOCKET, sources)
-        self.assertIn(self.home, host["Tmpfs"])
+        self.assertNotIn(self.home, host.get("Tmpfs") or {})
 
 
 @needs_docker
@@ -172,6 +176,7 @@ class ThinAgainstARealEngine(RealEngineCase):
         command = printed[0][printed[0].index("docker start"):].strip()
         started = subprocess.run(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(started.returncode, 0, started.stderr)
+        self._wait_until_ready()
         again = self.thin(cwd=self.tmp)
         self.assertIn("Usage:", again.stderr)
 
@@ -471,6 +476,14 @@ class ScheduleInTheEngineContainer(RealEngineCase):
         path = self.checkout(self.projects, "inside")
         lock = os.path.join(self.state, "lock")
         write(lock, "")
+        sched_pid = int(
+            self.inside(
+                "sh",
+                "-c",
+                'for p in /proc/[0-9]*; do pid=${p##*/}; [ "$pid" -gt 1 ] || continue; [ "$pid" -ne "$$" ] || continue; cmd=$(tr "\\0" " " <"$p/cmdline" 2>/dev/null || true); case "$cmd" in *"/dev-container schedule run"*) kill -0 "$pid" 2>/dev/null && { echo "$pid"; break; } ;; esac; done',
+            ).stdout.strip()
+        )
+        self.assertGreater(sched_pid, 1)
         reservation = os.path.join(self.state, "leases", "demo-slot-1.json")
         write(
             reservation,
@@ -483,7 +496,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
                     "ssh_port": 0,
                     "owner": "-",
                     "setup": "creating",
-                    "pid": 1,
+                    "pid": sched_pid,
                     "boot_id": boot_before,
                 }
             ),
@@ -505,7 +518,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
     def test_thin_commands_run_in_the_same_container_as_the_running_schedule(self):
         self.wait_for_stamp("fast")
         schedule_boot = self.wait_for_boot_id()
-        ns_before = self.inside("readlink", "/proc/1/ns/pid").stdout.strip()
+        ns_before = self.inside("readlink", "/proc/1/ns/pid", user="0").stdout.strip()
         os.remove(os.path.join(self.state, "boot-id"))
 
         path = self.checkout(self.projects, "inside")
@@ -513,10 +526,122 @@ class ScheduleInTheEngineContainer(RealEngineCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_boot_id(), schedule_boot)
-        self.assertEqual(self.inside("readlink", "/proc/1/ns/pid").stdout.strip(), ns_before)
+        self.assertEqual(self.inside("readlink", "/proc/1/ns/pid", user="0").stdout.strip(), ns_before)
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@needs_docker
+class EngineSshdBox(RealEngineCase):
+    """Real-Docker tests for the self-contained SSH engine container box."""
+
+    bind_host_dirs = False
+
+    def setUp(self):
+        self.ssh_port = _free_port()
+        super().setUp()
+
+    def install(self):
+        key_dir = os.path.join(self.tmp, "ssh-client")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        self.priv_key = os.path.join(key_dir, "id_ed25519")
+        self.pub_key = self.priv_key + ".pub"
+        if not os.path.exists(self.priv_key):
+            subprocess.run(
+                ["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", self.priv_key],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        result = self.script(
+            ENGINE, "install",
+            "--ssh-port", f"127.0.0.1:{self.ssh_port}",
+            "--authorized-key", self.pub_key,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._wait_until_ready()
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", self.ssh_port), timeout=1.0):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"sshd did not listen on 127.0.0.1:{self.ssh_port} within 15s")
+                time.sleep(0.1)
+
+    def ssh(self, *cmd, input_text=None, check=False):
+        args = [
+            "ssh", "-T",
+            "-i", self.priv_key,
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-p", str(self.ssh_port),
+            f"{os.environ.get('USER', 'user')}@127.0.0.1",
+            *cmd,
+        ]
+        return subprocess.run(
+            args,
+            input=input_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=check,
+        )
+
+    def test_ssh_pubkey_login_environment_flock_and_docker_access(self):
+        res = self.ssh("id -u && command -v dev-container && flock -w 1 /tmp/lk true && docker info --format '{{.ServerVersion}}'")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(lines[0], str(os.getuid()))
+        self.assertEqual(lines[1], "/usr/local/bin/dev-container")
+
+        env_file = self.inside("cat", os.path.join(self.home, ".ssh", "environment")).stdout
+        self.assertNotIn("$", env_file)
+        self.assertEqual(
+            self.inside("stat", "-c", "%a", os.path.join(self.home, ".ssh", "environment")).stdout.strip(),
+            "600",
+        )
+        path_line = [l for l in env_file.splitlines() if l.startswith("PATH=")]
+        self.assertTrue(path_line, env_file)
+        self.assertLess(path_line[0].index("/usr/local/bin"), path_line[0].index(".local/bin"))
+
+        host_dir = os.path.join(self.state, "ssh-host")
+        self.assertEqual(self.inside("stat", "-c", "%a:%u:%g", host_dir, user="0").stdout.strip(), "700:0:0")
+        self.assertEqual(
+            self.inside("stat", "-c", "%a:%u:%g", os.path.join(host_dir, "ssh_host_ed25519_key"), user="0").stdout.strip(),
+            "600:0:0",
+        )
+
+    def test_ssh_auth_unlock_streams_into_tmpfs_ram_only(self):
+        token = "ghp_SENTINEL_SSH_BOX_UNLOCK"
+        res = self.ssh("dev-container auth-unlock --gh", input_text=token + "\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        stored = self.inside("sh", "-c", "stat -c %a /run/dev-container/* && cat /run/dev-container/*").stdout
+        self.assertIn("600", stored)
+        self.assertIn(token, stored)
+
+    def test_non_root_helper_passthrough_skips_entrypoint_setup(self):
+        res = docker(
+            "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--cap-drop", "ALL", self.image, "echo", "helper-ok",
+        )
+        self.assertEqual(res.stdout.strip(), "helper-ok")
+
+    def test_killing_sshd_exits_engine_container_nonzero(self):
+        wait_proc = subprocess.Popen(
+            ["docker", "wait", self.name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.inside("pkill", "-9", "sshd", user="0", check=False)
+        out, err = wait_proc.communicate(timeout=30)
+        self.assertNotEqual(out.strip(), "0", err)
 
 
 if __name__ == "__main__":
-    import unittest
-
     unittest.main()

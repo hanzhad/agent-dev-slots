@@ -473,3 +473,145 @@ fmt_duration() {
     printf '%dm' $(( secs / 60 ))
   fi
 }
+
+lease_check_resolve_root() {
+  local raw="$1" norm common_dir="" resolved="" base="" cand=""
+  norm=${raw//\\//}
+  while [[ "$norm" == */ && "$norm" != "/" ]]; do
+    norm=${norm%/}
+  done
+  if [[ -d "$norm" ]]; then
+    if common_dir=$(git -C "$norm" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+      resolved=$(dirname "$common_dir")
+    else
+      resolved=$(CDPATH= cd -P -- "$norm" 2>/dev/null && pwd) || resolved=""
+    fi
+  fi
+  if [[ -z "$resolved" ]]; then
+    base=${norm##*/}
+    if [[ -n "$base" && "$base" != "." && "$base" != ".." && -n "${DEV_CONTAINER_PROJECTS_ROOT:-}" ]]; then
+      cand="${DEV_CONTAINER_PROJECTS_ROOT%/}/$base"
+      if [[ -d "$cand" ]]; then
+        if common_dir=$(git -C "$cand" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+          resolved=$(dirname "$common_dir")
+        else
+          resolved=$(CDPATH= cd -P -- "$cand" 2>/dev/null && pwd) || resolved=""
+        fi
+      fi
+    fi
+  fi
+  [[ -n "$resolved" && -d "$resolved" ]] || return 1
+  engine_path_normalise "$resolved"
+}
+
+lease_check_find_lease() {
+  local slot="$1" resolved_root="$2"
+  local direct f f_root f_num base
+  direct=$(lease_file_of "$slot")
+  if [[ -f "$direct" ]]; then
+    printf '%s\n' "$direct"
+    return 0
+  fi
+  if [[ "$slot" =~ ^slot-([0-9]+)$ ]]; then
+    local want_num="${BASH_REMATCH[1]}"
+    for f in "$STATE"/leases/*.json; do
+      [[ -f "$f" ]] || continue
+      f_root=$(lease_field "$f" repo_root)
+      [[ -n "$f_root" ]] || continue
+      f_root=$(engine_path_normalise "$f_root")
+      [[ "$f_root" == "$resolved_root" ]] || continue
+      f_num=$(lease_field "$f" slot_num)
+      base=$(basename "$f" .json)
+      if [[ "$f_num" == "$want_num" ]] || [[ "$base" == *"-slot-${want_num}-"* ]] || [[ "$base" == *"-$slot" ]]; then
+        printf '%s\n' "$f"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+cmd_lease_check() {
+  local slot="" proj_arg="" session_id="" token_sha=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --project-root)
+        [[ $# -ge 2 ]] || die "lease-check: --project-root needs a path"
+        proj_arg="$2"
+        shift 2
+        ;;
+      --project-root=*)
+        proj_arg="${1#--project-root=}"
+        shift
+        ;;
+      --session)
+        [[ $# -ge 2 ]] || die "lease-check: --session needs an id"
+        session_id="$2"
+        shift 2
+        ;;
+      --session=*)
+        session_id="${1#--session=}"
+        shift
+        ;;
+      --token-sha256)
+        [[ $# -ge 2 ]] || die "lease-check: --token-sha256 needs a hex digest"
+        token_sha="$2"
+        shift 2
+        ;;
+      --token-sha256=*)
+        token_sha="${1#--token-sha256=}"
+        shift
+        ;;
+      -*)
+        die "Usage: $CALLER lease-check <slot> --project-root <path> --session <id> [--token-sha256 <hex64>]"
+        ;;
+      *)
+        [[ -z "$slot" ]] || die "Usage: $CALLER lease-check <slot> --project-root <path> --session <id> [--token-sha256 <hex64>]"
+        slot="$1"
+        shift
+        ;;
+    esac
+  done
+  [[ -n "$slot" && -n "$proj_arg" && -n "$session_id" ]] \
+    || die "Usage: $CALLER lease-check <slot> --project-root <path> --session <id> [--token-sha256 <hex64>]"
+  valid_name "$slot"
+  if [[ -n "$token_sha" ]]; then
+    [[ "$token_sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "lease-check: --token-sha256 must be 64 hex characters"
+  fi
+
+  local resolved_root
+  resolved_root=$(lease_check_resolve_root "$proj_arg") \
+    || die "lease-check: cannot resolve project root '$proj_arg'"
+
+  local lease sid token_file
+  lease=$(lease_check_find_lease "$slot" "$resolved_root") \
+    || die "lease-check: no lease for '$slot'"
+  sid=$(basename "$lease" .json)
+  [[ -z "$(lease_field "$lease" setup)" ]] || die "lease-check: '$slot' is still in setup"
+  token_file=$(lease_token_file_of "$sid")
+  [[ -f "$token_file" && -s "$token_file" ]] || die "lease-check: missing lease token for '$slot'"
+
+  idle_limit_load
+  lease_is_live "$lease" || die "lease-check: lease '$slot' is not live"
+
+  local lease_root
+  lease_root=$(lease_field "$lease" repo_root)
+  [[ -n "$lease_root" ]] || die "lease-check: '$slot' has no repo_root"
+  lease_root=$(engine_path_normalise "$lease_root")
+  [[ "$lease_root" == "$resolved_root" ]] \
+    || die "lease-check: '$slot' belongs to '$lease_root', not '$resolved_root'"
+
+  local owner lease_ref=""
+  owner=$(lease_owner_field "$lease")
+  lease_ref=$(session_owner_ref "$owner" || true)
+  [[ -n "$lease_ref" && "${lease_ref#local_}" == "${session_id#local_}" ]] \
+    || die "lease-check: '$slot' is owned by '$owner', not session '$session_id'"
+
+  if [[ -n "$token_sha" ]]; then
+    local lease_sha
+    lease_sha=$(lease_field "$lease" lease_token_sha256)
+    [[ -n "$lease_sha" && "${lease_sha,,}" == "${token_sha,,}" ]] \
+      || die "lease-check: token sha256 mismatch for '$slot'"
+  fi
+  exit 0
+}

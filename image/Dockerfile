@@ -11,9 +11,11 @@ COPY bin /opt/dev-container/bin
 COPY lib /opt/dev-container/lib
 COPY templates /opt/dev-container/templates
 COPY image/toolbox /opt/dev-container/toolbox
-RUN ln -s /opt/dev-container/bin/dev-container /usr/local/bin/dev-container
+COPY image/engine-box-entrypoint.sh /usr/local/bin/engine-box-entrypoint.sh
+RUN chmod +x /usr/local/bin/engine-box-entrypoint.sh \
+ && ln -s /opt/dev-container/bin/dev-container /usr/local/bin/dev-container
 
 ENV DOCKER_BUILDKIT=1 BUILDX_NO_DEFAULT_ATTESTATIONS=1
 
-ENTRYPOINT ["/sbin/tini", "--"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/engine-box-entrypoint.sh"]
 CMD ["dev-container", "schedule", "run"]

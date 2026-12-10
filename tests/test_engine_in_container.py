@@ -22,13 +22,13 @@ class EngineInContainer(DevContainerTestCase):
         self.harness.build_fixture_repo(with_parent_env=IDENTITY)
         self.engine = os.path.join(REPO_ROOT, SCRIPT_REL)
 
-    def engine_run(self, *args, drop=(), **extra):
+    def engine_run(self, *args, cwd=None, drop=(), **extra):
         env = self.harness._env(None)
         env.update(extra)
         for name in drop:
             env.pop(name, None)
         return subprocess.run(
-            ["bash", self.engine, *args], cwd=self.harness.tmp, env=env,
+            ["bash", self.engine, *args], cwd=cwd or self.harness.tmp, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
         )
 
@@ -109,6 +109,57 @@ class EngineInContainer(DevContainerTestCase):
         for args in (["run", "shared", "--", "true"], ["db-target", "shared"], ["install", "shared"]):
             result = self.engine_run(*args, DEV_CONTAINER_DOCKERENV_PATH=marker)
             self.assertNotRegex(result.stderr.decode(), refusal, args)
+
+    def test_in_container_with_unset_caller_pwd_defaults_to_pwd_across_dispatch_adopt_and_migrate_names(self):
+        self.a_slot(39269)
+        marker = os.path.join(self.harness.tmp, "pretend-dockerenv")
+        open(marker, "w", encoding="utf-8").close()
+        sub = os.path.join(self.harness.fixture_repo, ".devcontainer")
+
+        # Main dispatch: cwd strictly under DEV_CONTAINER_PROJECTS_ROOT resolves as checkout
+        res_list = self.engine_run(
+            "list", "--brief", cwd=sub, drop=("DEV_CONTAINER_CALLER_PWD",),
+            DEV_CONTAINER_DOCKERENV_PATH=marker,
+        )
+        self.assertEqual(res_list.returncode, 0, res_list.stderr.decode())
+        self.assertIn("shared", res_list.stdout.decode())
+
+        # adopt & migrate-names: cwd strictly under DEV_CONTAINER_PROJECTS_ROOT resolves without DEV_CONTAINER_CALLER_PWD
+        res_migrate = self.engine_run(
+            "migrate-names", "--dry-run", cwd=sub, drop=("DEV_CONTAINER_CALLER_PWD",),
+            DEV_CONTAINER_DOCKERENV_PATH=marker,
+        )
+        self.assertEqual(res_migrate.returncode, 0, res_migrate.stderr.decode())
+
+        res_adopt = self.engine_run(
+            "adopt", cwd=sub, drop=("DEV_CONTAINER_CALLER_PWD",),
+            DEV_CONTAINER_DOCKERENV_PATH=marker,
+        )
+        self.assertNotIn("DEV_CONTAINER_CALLER_PWD is not set", res_adopt.stderr.decode())
+
+    def test_in_container_with_unset_caller_pwd_refuses_outside_projects_root_and_root_itself(self):
+        self.a_slot(39272)
+        marker = os.path.join(self.harness.tmp, "pretend-dockerenv")
+        open(marker, "w", encoding="utf-8").close()
+        elsewhere = os.path.join(self.harness.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+
+        # Explicit non-ancestor DEV_CONTAINER_PROJECTS_ROOT
+        for verb_args in (["list", "--brief"], ["adopt"], ["migrate-names", "--dry-run"]):
+            res = self.engine_run(
+                *verb_args, cwd=self.harness.fixture_repo, drop=("DEV_CONTAINER_CALLER_PWD",),
+                DEV_CONTAINER_DOCKERENV_PATH=marker, DEV_CONTAINER_PROJECTS_ROOT=elsewhere,
+            )
+            self.assertNotEqual(res.returncode, 0, f"{verb_args}: {res.stdout.decode()}")
+            self.assertIn("engine install --projects-root", res.stderr.decode(), verb_args)
+
+        # Running from DEV_CONTAINER_PROJECTS_ROOT itself preserves refusal
+        res_root = self.engine_run(
+            "list", "--brief", cwd=self.harness.fixture_repo, drop=("DEV_CONTAINER_CALLER_PWD",),
+            DEV_CONTAINER_DOCKERENV_PATH=marker, DEV_CONTAINER_PROJECTS_ROOT=self.harness.fixture_repo,
+        )
+        self.assertNotEqual(res_root.returncode, 0, res_root.stdout.decode())
+        self.assertIn("engine install --projects-root", res_root.stderr.decode())
 
 
 class PortInUse(DevContainerTestCase):

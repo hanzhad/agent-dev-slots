@@ -309,11 +309,13 @@ cmd_adopt() {
         ;;
     esac
   done
+  local caller_pwd
+  caller_pwd=$(engine_caller_pwd)
   if [[ -z "$target" ]]; then
-    target=${DEV_CONTAINER_CALLER_PWD:-}
+    target=$caller_pwd
     [[ -n "$target" ]] || die "adopt was not given a checkout directory and DEV_CONTAINER_CALLER_PWD is not set"
-  elif [[ "$target" != /* && -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
-    target="${DEV_CONTAINER_CALLER_PWD%/}/$target"
+  elif [[ "$target" != /* && -n "$caller_pwd" ]]; then
+    target="${caller_pwd%/}/$target"
   fi
   [[ -d "$target" ]] || die "adopt: $target is not a directory"
   target=$(CDPATH= cd -P -- "$target" 2>/dev/null && pwd) || die "adopt: $target is not a directory"

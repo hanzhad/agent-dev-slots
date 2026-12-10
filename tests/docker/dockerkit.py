@@ -8,9 +8,11 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 GUARD = "DEV_CONTAINER_DOCKER_TESTS"
@@ -97,6 +99,7 @@ class RealEngineCase(unittest.TestCase):
     """A fresh engine container per test, sharing built images unless fresh_image = True."""
 
     fresh_image = False
+    bind_host_dirs = True
 
     def setUp(self):
         self.uid = secrets.token_hex(3)
@@ -116,6 +119,8 @@ class RealEngineCase(unittest.TestCase):
 
     def cleanup_docker(self):
         docker("rm", "-f", self.name, check=False)
+        for suffix in ("projects", "state", "home"):
+            docker("volume", "rm", "-f", f"{self.name}-{suffix}", check=False)
         if self.fresh_image:
             docker("rmi", "-f", self.image, check=False)
 
@@ -145,11 +150,49 @@ class RealEngineCase(unittest.TestCase):
         )
 
     def install(self):
-        result = self.script(ENGINE, "install", "--projects-root", self.projects)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            ssh_port = sock.getsockname()[1]
+        if self.bind_host_dirs:
+            os.makedirs(self.state, exist_ok=True)
+            result = self.script(
+                ENGINE,
+                "install",
+                "--projects-bind",
+                self.projects,
+                "--state-volume",
+                self.state,
+                "--ssh-port",
+                f"127.0.0.1:{ssh_port}",
+            )
+        else:
+            result = self.script(
+                ENGINE,
+                "install",
+                "--projects-root",
+                self.projects,
+                "--ssh-port",
+                f"127.0.0.1:{ssh_port}",
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self._wait_until_ready()
+
+    def _wait_until_ready(self, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        env_path = os.path.join(self.home, ".ssh", "environment")
+        while True:
+            res = self.inside("test", "-f", env_path, check=False)
+            if res.returncode == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"engine container {self.name} did not finish entrypoint init within {timeout}s: {res.stderr}"
+                )
+            time.sleep(0.1)
 
     def inside(self, *cmd, user=None, workdir=None, check=True):
-        flags = (["-u", user] if user else []) + (["-w", workdir] if workdir else [])
+        effective_user = str(os.getuid()) if user is None else user
+        flags = (["-u", effective_user] if effective_user else []) + (["-w", workdir] if workdir else [])
         return docker("exec", *flags, self.name, *cmd, check=check)
 
     def thin(self, *args, cwd):

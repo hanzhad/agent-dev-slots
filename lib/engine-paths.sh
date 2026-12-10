@@ -12,6 +12,18 @@
 
 engine_in_container() { [[ -n "${DEV_CONTAINER_PROJECTS_ROOT:-}" ]]; }
 
+engine_running_in_docker() {
+  engine_in_container && [[ -f "${DEV_CONTAINER_DOCKERENV_PATH:-/.dockerenv}" ]]
+}
+
+engine_caller_pwd() {
+  if [[ -n "${DEV_CONTAINER_CALLER_PWD:-}" ]]; then
+    printf '%s\n' "$DEV_CONTAINER_CALLER_PWD"
+  elif engine_running_in_docker; then
+    pwd -P
+  fi
+}
+
 engine_visible_roots() {
   [[ -z "${DEV_CONTAINER_PROJECTS_ROOT:-}" ]] || printf '%s\n' "${DEV_CONTAINER_PROJECTS_ROOT%/}"
   [[ -z "${STATE:-}" ]] || printf '%s\n' "${STATE%/}"

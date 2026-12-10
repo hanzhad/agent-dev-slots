@@ -114,6 +114,7 @@ sub is_blocked_rel {
             next if $i == $last_idx && $s eq '.env.example';
             return 1;
         }
+        next if $i == $last_idx && $s eq 'project.env' && $ws_rel ne 'project.env';
         return 1 if $s =~ /\.env$/ || $s =~ /\.(?:pem|key|secrets\.yml)$/ || $s =~ /^id_/;
     }
     return 0;

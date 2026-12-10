@@ -3,9 +3,11 @@ import os
 import pty
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import time
 import unittest
 
 if os.path.dirname(__file__) not in sys.path:
@@ -20,6 +22,7 @@ from harness import (
     SLOT_PORT_BLOCK,
     project_env_text,
     slot_port,
+    wait_until,
 )
 
 MAIN_ENV = (
@@ -576,6 +579,86 @@ PATH="{self.remote_bin}:$ORIG_ENGINE_PATH" DEV_CONTAINER_PROJECTS_ROOT="{remote_
         ok = self._run_thin("expose", name, "3000", cwd=mirror_dir, script=GLOBAL)
         self.assertEqual(ok.returncode, 0, ok.stderr.decode())
         self.assertEqual(len(self._ssh_calls()), 2)
+
+    def test_thin_expose_forwards_for_holder_regardless_of_flag_position(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        acq = self.harness.run("acquire", "--for", "h", "--as", "Agent [ef]")
+        self.assertEqual(acq.returncode, 0, acq.stderr.decode())
+        name = self.harness.acquired_slot_name(acq)
+
+        for cmd_args in (
+            ("expose", "--for", "h", name, "3000"),
+            ("expose", name, "3000", "--for", "h"),
+        ):
+            with self.subTest(cmd_args=cmd_args):
+                self._clear_ssh_calls()
+                res = self._run_thin(*cmd_args)
+                self.assertEqual(res.returncode, 0, res.stderr.decode())
+                calls = self._ssh_calls()
+                self.assertEqual(len(calls), 2)
+                self.assertIn(f"'{name}' '3000' '--for' 'h'", calls[1][-1])
+
+    def test_expose_hold_keeps_bridge_listening_while_stdin_open_and_exits_on_eof(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        acq = self.harness.run("acquire", "--for", "hold-open", "--as", "Agent [ho]")
+        self.assertEqual(acq.returncode, 0, acq.stderr.decode())
+        name = self.harness.acquired_slot_name(acq)
+
+        orig_docker = shutil.which("docker", path=self.harness._env(None)["PATH"])
+        stub_bin = os.path.join(self.harness.tmp, "hold-stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        docker_stub = (
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *\"dev-container.expose-sid=\"*) echo fake-helper-cid; exit 0 ;;\n"
+            "  *\"{{.Config.Image}}\"*) echo alpine:latest; exit 0 ;;\n"
+            "  *\"fake-helper-cid\"*) exit 0 ;;\n"
+            "esac\n"
+            f'exec "{orig_docker}" "$@"\n'
+        )
+        self._write_exe(os.path.join(stub_bin, "docker"), docker_stub)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            bridge_port = probe_sock.getsockname()[1]
+
+        env = self.harness._env(None)
+        env["PATH"] = stub_bin + os.pathsep + env["PATH"]
+        proc = subprocess.Popen(
+            [self.harness.script, "expose-hold", name, "3000", "--bridge-port", str(bridge_port)],
+            cwd=self.harness.fixture_repo,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe and not pipe.closed:
+                    pipe.close()
+        self.addCleanup(cleanup_proc)
+
+        def can_connect():
+            if proc.poll() is not None:
+                raise AssertionError(f"expose-hold exited early ({proc.returncode}): {proc.stderr.read().decode()}")
+            try:
+                with socket.create_connection(("127.0.0.1", bridge_port), timeout=0.5):
+                    return True
+            except OSError:
+                return False
+
+        wait_until(can_connect, timeout=10.0, interval=0.05, message="expose-hold never opened bridge_port")
+        time.sleep(1.0)
+        self.assertIsNone(proc.poll(), "expose-hold exited prematurely while stdin was open")
+        self.assertTrue(can_connect(), "bridge_port stopped accepting connections after 1s")
+
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        err = proc.stderr.read()
+        self.assertEqual(rc, 0, err.decode())
 
 
 if __name__ == "__main__":

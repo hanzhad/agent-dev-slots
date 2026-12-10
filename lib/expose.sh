@@ -266,9 +266,11 @@ cmd_expose_hold() {
   }
   trap cleanup_expose_session RETURN
 
-  python3 - "$bridge_port" "$helper_cid" "$target_host" "$target_port" <<'PYEOF'
+  local py_script
+  IFS= read -r -d '' py_script <<'PYEOF' || true
 import os
 import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -362,6 +364,14 @@ def watch_stdin():
                 pass
             break
 
+def notify_stop(*_args):
+    try:
+        os.write(w_pipe, b"x")
+    except OSError:
+        pass
+
+signal.signal(signal.SIGTERM, notify_stop)
+signal.signal(signal.SIGINT, notify_stop)
 threading.Thread(target=watch_stdin, daemon=True).start()
 
 try:
@@ -380,4 +390,5 @@ finally:
         except OSError:
             pass
 PYEOF
+  python3 -c "$py_script" "$bridge_port" "$helper_cid" "$target_host" "$target_port"
 }

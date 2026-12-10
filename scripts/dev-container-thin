@@ -251,9 +251,16 @@ if [ "${1:-}" = "sync-project" ]; then
         exit 1
       fi
       git -C "$sync_dir" add -A
-      git -C "$sync_dir" reset -q -- .env '.env.*' '*.pem' '*.key' .dev-container-adopted 2>/dev/null || true
-      [ -f "$sync_dir/.env.example" ] && git -C "$sync_dir" add -f -- .env.example 2>/dev/null || true
-      [ -f "$sync_dir/.env.test" ] && git -C "$sync_dir" add -f -- .env.test 2>/dev/null || true
+      git -C "$sync_dir" rm -r --cached -q --ignore-unmatch -- \
+        ':(glob)**/.env' ':(glob)**/.env.*' ':(glob)**/*.pem' ':(glob)**/*.key' ':(glob)**/.dev-container-adopted' \
+        '.env' '.env.*' '*.pem' '*.key' '.dev-container-adopted' 2>/dev/null || true
+      (
+        cd "$sync_dir" &&
+        find . -path './.git' -prune -o \( -name '.env.example' -o -name '.env.test' \) -type f -print
+      ) | while IFS= read -r allow_env; do
+        allow_env=${allow_env#./}
+        [ -n "$allow_env" ] && git -C "$sync_dir" add -f -- "$allow_env" 2>/dev/null || true
+      done
       if ! git -C "$sync_dir" diff --cached --quiet 2>/dev/null || ! git -C "$sync_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
         if git -C "$sync_dir" config user.name >/dev/null 2>&1 && git -C "$sync_dir" config user.email >/dev/null 2>&1; then
           git -C "$sync_dir" commit -q --allow-empty -m "Initial commit"
@@ -335,7 +342,59 @@ if [ "${1:-}" = "expose" ]; then
   done
   if [ "$exp_help" = "0" ]; then
     shift
-    plan_cmd=$(build_remote_cmd expose-plan "$@")
+    plan_raw_cmd=$(build_remote_cmd expose-plan "$@")
+    exp_slot=
+    exp_target=
+    exp_for=
+    exp_have_for=0
+    exp_parse_ok=1
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --for)
+          shift
+          if [ $# -gt 0 ] && [ -n "${1:-}" ]; then
+            exp_for=$1
+            exp_have_for=1
+          else
+            exp_parse_ok=0
+            break
+          fi
+          ;;
+        --for=*)
+          exp_for=${1#--for=}
+          if [ -n "$exp_for" ]; then
+            exp_have_for=1
+          else
+            exp_parse_ok=0
+            break
+          fi
+          ;;
+        -*)
+          exp_parse_ok=0
+          break
+          ;;
+        *)
+          if [ -z "$exp_slot" ]; then
+            exp_slot=$1
+          elif [ -z "$exp_target" ]; then
+            exp_target=$1
+          else
+            exp_parse_ok=0
+            break
+          fi
+          ;;
+      esac
+      shift
+    done
+    if [ "$exp_parse_ok" = "1" ] && [ -n "$exp_slot" ] && [ -n "$exp_target" ]; then
+      if [ "$exp_have_for" = "1" ]; then
+        plan_cmd=$(build_remote_cmd expose-plan "$exp_slot" "$exp_target" --for "$exp_for")
+      else
+        plan_cmd=$(build_remote_cmd expose-plan "$exp_slot" "$exp_target")
+      fi
+    else
+      plan_cmd=$plan_raw_cmd
+    fi
     exp_rc=0
     exp_plan=$(ssh_exec -T "$ssh_target" "$plan_cmd") || exp_rc=$?
     if [ "$exp_rc" -ne 0 ]; then
@@ -363,9 +422,11 @@ EOF_PLAN
       echo "$caller expose: invalid expose-plan output" >&2
       exit 1
     fi
-    exp_slot=${1:-}
-    exp_target=${2:-}
-    exp_hold_cmd=$(build_remote_cmd expose-hold "$exp_slot" "$exp_target" --bridge-port "$exp_bp")
+    if [ "$exp_have_for" = "1" ]; then
+      exp_hold_cmd=$(build_remote_cmd expose-hold "$exp_slot" "$exp_target" --for "$exp_for" --bridge-port "$exp_bp")
+    else
+      exp_hold_cmd=$(build_remote_cmd expose-hold "$exp_slot" "$exp_target" --bridge-port "$exp_bp")
+    fi
     for exp_hp in $exp_ports; do
       printf 'EXPOSED http://localhost:%s -> %s:%s\n' "$exp_hp" "$exp_th" "$exp_tp" >&2
       exp_ssh_rc=0

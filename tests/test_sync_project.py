@@ -138,6 +138,46 @@ class TestSyncProjectClient(FakeSshCase):
         ).stdout.decode()
         self.assertNotIn(".dev-container-adopted", status)
 
+    def test_sync_project_autocommit_excludes_nested_secrets_from_git_and_tar(self):
+        nested_secret = "super-secret-nested-sentinel-xyz"
+        nested_local_secret = "super-secret-nested-local-sentinel-abc"
+        _write_file(os.path.join(self.local_repo, "sub", ".env"), f"TOKEN={nested_secret}\n")
+        _write_file(os.path.join(self.local_repo, "sub", ".env.local"), f"TOKEN={nested_local_secret}\n")
+        _write_file(os.path.join(self.local_repo, "sub", ".env.example"), "PORT=4000\n")
+
+        tar_out = os.path.join(self.tmp, "nested-synced.tar")
+        self._stub(
+            "ssh",
+            "#!/bin/sh\n"
+            f'cat > "{tar_out}"\n'
+            "exit 0\n",
+        )
+        res = self.sh(
+            THIN,
+            "sync-project",
+            self.local_repo,
+            "--autocommit",
+            cwd=self.tmp,
+            env=self.env(DEV_CONTAINER_SSH_TARGET="dev-engine"),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+
+        tracked = subprocess.run(
+            [self.git, "-C", self.local_repo, "ls-files"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ).stdout.splitlines()
+        self.assertNotIn("sub/.env", tracked)
+        self.assertNotIn("sub/.env.local", tracked)
+        self.assertIn("sub/.env.example", tracked)
+
+        with open(tar_out, "rb") as handle:
+            raw_tar = handle.read()
+        self.assertNotIn(nested_secret.encode("utf-8"), raw_tar)
+        self.assertNotIn(nested_local_secret.encode("utf-8"), raw_tar)
+
 
 class TestSyncProjectEngine(DevContainerTestCase):
     """Engine-side contract for `sync-project` / `cmd_adopt` with local prototypes."""

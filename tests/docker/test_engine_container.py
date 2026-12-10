@@ -477,8 +477,13 @@ class ScheduleInTheEngineContainer(RealEngineCase):
         lock = os.path.join(self.state, "lock")
         write(lock, "")
         sched_pid = int(
-            self.inside("sh", "-c", "ps -o pid,args | awk '/dev-container schedule run/ && !/awk/ && !/sh -c/ {print $1; exit}'").stdout.strip()
+            self.inside(
+                "sh",
+                "-c",
+                'for p in /proc/[0-9]*; do pid=${p##*/}; [ "$pid" -gt 1 ] || continue; [ "$pid" -ne "$$" ] || continue; cmd=$(tr "\\0" " " <"$p/cmdline" 2>/dev/null || true); case "$cmd" in *"/dev-container schedule run"*) kill -0 "$pid" 2>/dev/null && { echo "$pid"; break; } ;; esac; done',
+            ).stdout.strip()
         )
+        self.assertGreater(sched_pid, 1)
         reservation = os.path.join(self.state, "leases", "demo-slot-1.json")
         write(
             reservation,

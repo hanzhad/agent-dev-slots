@@ -977,6 +977,88 @@ class VolumeModeContractTests(DevContainerTestCase):
         res_restart = self._run_volume_mode("restart", name)
         self.assertNotEqual(res_restart.returncode, 0, "restart must run contract_problems on COMPOSE_FILES")
 
+    def test_contract_rejects_variable_bind_mounts_and_non_workspace_targets(self):
+        cases = [
+            (
+                "inline variable source on db",
+                """services:
+  app:
+    image: node:22-bookworm
+    volumes:
+      - ${WORKSPACE_DIR:-..}:/workspace
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+  db:
+    image: postgres:16
+    volumes: [ "${DATA_DIR}:/data" ]
+""",
+            ),
+            (
+                "bare $HOME source on app",
+                """services:
+  app:
+    image: node:22-bookworm
+    volumes:
+      - ${WORKSPACE_DIR:-..}:/workspace
+      - $HOME:/h
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+""",
+            ),
+            (
+                "WORKSPACE_DIR mounted to non-/workspace target on app",
+                """services:
+  app:
+    image: node:22-bookworm
+    volumes:
+      - ${WORKSPACE_DIR}:/other
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+""",
+            ),
+            (
+                "long-form WORKSPACE_DIR mounted to non-/workspace target on app",
+                """services:
+  app:
+    image: node:22-bookworm
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_DIR:-..}
+        target: /other
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+""",
+            ),
+        ]
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        for label, compose_text in cases:
+            with self.subTest(label=label):
+                self._write_compose("docker-compose.yml", compose_text)
+                result = self._run_volume_mode("acquire", "--for", "var-bind-holder")
+                self.assertNotEqual(result.returncode, 0, f"{label} must be rejected in volume mode")
+
+    def test_contract_allows_workspace_default_named_and_anonymous_volumes_in_volume_mode(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        self._write_compose("docker-compose.yml", """services:
+  app:
+    image: node:22-bookworm
+    volumes:
+      - ${WORKSPACE_DIR:-..}:/workspace
+      - /tmp/anon-cache
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+  db:
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - type: tmpfs
+        target: /run/shm
+volumes:
+  pgdata:
+""")
+        result = self._run_volume_mode("acquire", "--for", "valid-vol-holder")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
 
 class VolumeModeHintsTests(DevContainerTestCase):
     def test_volume_mode_hints_do_not_leak_localhost_ssh_port_or_internal_paths(self):

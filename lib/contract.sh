@@ -119,13 +119,41 @@ contract_workspace_uses() {
 contract_volume_bind_mounts() {
   awk -v app="$CONTRACT_SERVICE" '
     function indent(s) { match(s, /^ */); return RLENGTH }
-    function is_host_path(s) {
-      return (s == "." || s == ".." || s ~ /^(\/|\.\/|\.\.\/|~)/ || s ~ /\//)
+    function is_named_volume(s) {
+      return (s ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/)
+    }
+    function split_vol(v, out,    i, c, depth, n, cur) {
+      delete out
+      depth = 0; n = 1; cur = ""
+      for (i = 1; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == "{" && (depth > 0 || (i > 1 && substr(v, i - 1, 1) == "$"))) depth++
+        else if (c == "}" && depth > 0) depth--
+        if (c == ":" && depth == 0) {
+          out[n++] = cur
+          cur = ""
+        } else {
+          cur = cur c
+        }
+      }
+      out[n] = cur
+      return n
+    }
+    function is_allowed_workspace_mount(src, tgt) {
+      return (svc == app && src ~ /^\$\{WORKSPACE_DIR([:}-]|$)/ && tgt == "/workspace")
+    }
+    function check_short(v, line_no,    parts, n, src, tgt) {
+      n = split_vol(v, parts)
+      if (n < 2) return
+      src = parts[1]; tgt = parts[2]
+      if (!is_named_volume(src) && !is_allowed_workspace_mount(src, tgt)) {
+        print line_no "\t" svc "\t" src
+      }
     }
     function flush_long() {
       if (!in_long) return
-      if (l_type == "bind" || is_host_path(l_src)) {
-        if (!(svc == app && l_src ~ /^\$\{WORKSPACE_DIR([:}-]|$)/ && l_tgt == "/workspace")) {
+      if (l_type == "bind" || (l_src != "" && !is_named_volume(l_src))) {
+        if (!is_allowed_workspace_mount(l_src, l_tgt)) {
           print l_line "\t" svc "\t" (l_src != "" ? l_src : "bind")
         }
       }
@@ -142,7 +170,17 @@ contract_volume_bind_mounts() {
         svc = $0; sub(/^ */, "", svc); sub(/:.*/, "", svc); inv = 0; next
       }
       if (inv && (n < vind || (n == vind && $0 !~ /^ *-/))) { flush_long(); inv = 0 }
-      if ($0 ~ /^ *volumes:[ \t]*$/) { flush_long(); inv = 1; vind = n; next }
+      if ($0 ~ /^ *volumes:[ \t]*\[.*\]/) {
+        flush_long(); inv = 0
+        inline = $0; sub(/^ *volumes:[ \t]*\[/, "", inline); sub(/\][ \t]*(#.*)?$/, "", inline)
+        m = split(inline, items, ",")
+        for (j = 1; j <= m; j++) {
+          it = items[j]; gsub(/^[ \t]+|[ \t]+$/, "", it); gsub(/["\047]/, "", it)
+          if (it != "") check_short(it, NR)
+        }
+        next
+      }
+      if ($0 ~ /^ *volumes:[ \t]*(#.*)?$/) { flush_long(); inv = 1; vind = n; next }
       if (!inv) next
       if ($0 ~ /^ *-[ \t]/) {
         flush_long()
@@ -155,13 +193,7 @@ contract_volume_bind_mounts() {
           else if (k == "target") l_tgt = val
           next
         }
-        split(v, parts, ":")
-        src = parts[1]; tgt = parts[2]
-        if (is_host_path(src)) {
-          if (!(svc == app && src ~ /^\$\{WORKSPACE_DIR([:}-]|$)/ && tgt == "/workspace")) {
-            print NR "\t" svc "\t" src
-          }
-        }
+        check_short(v, NR)
         next
       }
       if (in_long) {

@@ -226,6 +226,13 @@ if [[ ( "${1:-}" == compose || "${1:-}" == run ) && "$*" == *dev-container-clone
   done
   voldir="$DOCKER_STUB_STATE/volumes/$vol"
   mkdir -p "$voldir"
+  tmp_src=""
+  if [[ -z "$src" && ! -t 0 ]]; then
+    tmp_src=$(mktemp -d)
+    if tar -C "$tmp_src" -xpf - 2>/dev/null && [[ -e "$tmp_src/.git" ]]; then
+      src="$tmp_src"
+    fi
+  fi
   if [[ -n "$src" && -d "$src" ]]; then
     rm -rf "$voldir"
     mkdir -p "$voldir"
@@ -247,6 +254,7 @@ if [[ ( "${1:-}" == compose || "${1:-}" == run ) && "$*" == *dev-container-clone
       grep -Fxq "$p" "$excl" 2>/dev/null || echo "$p" >>"$excl"
     done
   fi
+  [[ -z "$tmp_src" ]] || rm -rf "$tmp_src"
   exit 0
 fi
 

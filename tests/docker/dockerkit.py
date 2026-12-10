@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -97,6 +98,7 @@ class RealEngineCase(unittest.TestCase):
     """A fresh engine container per test, sharing built images unless fresh_image = True."""
 
     fresh_image = False
+    bind_host_dirs = True
 
     def setUp(self):
         self.uid = secrets.token_hex(3)
@@ -147,7 +149,30 @@ class RealEngineCase(unittest.TestCase):
         )
 
     def install(self):
-        result = self.script(ENGINE, "install", "--projects-root", self.projects)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            ssh_port = sock.getsockname()[1]
+        if self.bind_host_dirs:
+            os.makedirs(self.state, exist_ok=True)
+            result = self.script(
+                ENGINE,
+                "install",
+                "--projects-bind",
+                self.projects,
+                "--state-volume",
+                self.state,
+                "--ssh-port",
+                f"127.0.0.1:{ssh_port}",
+            )
+        else:
+            result = self.script(
+                ENGINE,
+                "install",
+                "--projects-root",
+                self.projects,
+                "--ssh-port",
+                f"127.0.0.1:{ssh_port}",
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def inside(self, *cmd, user=None, workdir=None, check=True):

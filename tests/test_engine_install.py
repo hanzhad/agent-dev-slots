@@ -104,7 +104,10 @@ class EngineInstall(FakeDockerCase):
         self.assertIn("DEV_CONTAINER_PROJECTS_MODE=bind", envs)
         self.assertIn(f"DEV_CONTAINER_PROJECTS_ROOT={self.projects}", envs)
 
-        bad = self.install("--projects-bind", os.path.join(self.tmp, "no-such-dir"))
+        bad = (
+            open(self.docker_log, "w").close(),
+            self.install("--projects-bind", os.path.join(self.tmp, "no-such-dir")),
+        )[1]
         self.assertNotEqual(bad.returncode, 0)
         self.assertEqual([c for c in self.calls_of("run") if "--rm" not in c], [])
         self.assertIn("projects", (bad.stdout + bad.stderr).decode().lower())
@@ -113,9 +116,11 @@ class EngineInstall(FakeDockerCase):
         default_call = self.installed()
         self.assertIn("127.0.0.1:2222:2222", option_values(default_call, "-p", "--publish"))
 
+        open(self.docker_log, "w").close()
         port_only = self.installed("--ssh-port", "2223")
         self.assertIn("127.0.0.1:2223:2222", option_values(port_only, "-p", "--publish"))
 
+        open(self.docker_log, "w").close()
         with_ip = self.installed("--ssh-port", "0.0.0.0:2224")
         self.assertIn("0.0.0.0:2224:2222", option_values(with_ip, "-p", "--publish"))
 

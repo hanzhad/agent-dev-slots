@@ -476,7 +476,9 @@ class ScheduleInTheEngineContainer(RealEngineCase):
         path = self.checkout(self.projects, "inside")
         lock = os.path.join(self.state, "lock")
         write(lock, "")
-        sched_pid = int(self.inside("sh", "-c", "pgrep -f 'schedule run' | head -n 1").stdout.strip())
+        sched_pid = int(
+            self.inside("sh", "-c", "ps -o pid,args | awk '/dev-container schedule run/ && !/awk/ && !/sh -c/ {print $1; exit}'").stdout.strip()
+        )
         reservation = os.path.join(self.state, "leases", "demo-slot-1.json")
         write(
             reservation,

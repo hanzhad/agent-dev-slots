@@ -220,6 +220,7 @@ class ThinAgainstARealEngine(RealEngineCase):
         self.assertNotIn("locked", (checked.stdout + checked.stderr).lower())
 
         docker("restart", self.name)
+        self._wait_until_ready()
         after_entries = self.inside(
             "sh", "-c", 'for f in /run/dev-container/*; do [ -e "$f" ] && echo "$f"; done; true'
         ).stdout.splitlines()

@@ -1243,6 +1243,44 @@ class CallerLifelineLifecycle(DevContainerTestCase):
         self.assertFalse(os.path.exists(self.harness.lease_path("slot-1")))
         self.assertTrue(os.path.isfile(self.harness.lease_path("slot-2")))
 
+    def test_caller_abort_completes_rollback_when_stdout_and_stderr_pipes_are_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state")
+            marker = os.path.join(tmp, "rollback-ok")
+            lease = os.path.join(state, "leases", "slot-1.json")
+            os.makedirs(os.path.dirname(lease), exist_ok=True)
+            with open(lease, "w", encoding="utf-8") as handle:
+                handle.write("{}\n")
+            script = "\n".join([
+                "set -euo pipefail",
+                f'STATE="{state}"',
+                "LOCK_HELD=0",
+                "AGENT_TOKEN_LOCK_HELD=0",
+                f'RESERVED_LEASE="{lease}"',
+                "lock_release() { :; }",
+                f'abort_acquire_slot() {{ echo "echo_on_closed_pipe"; echo "err_on_closed_pipe" >&2; : > "{marker}"; }}',
+                'source "$1"',
+                "DEV_CONTAINER_CALLER_LIFELINE=stdin",
+                "caller_lifeline_start",
+                "echo READY",
+                "caller_run_interruptible sleep 10",
+            ])
+            proc = subprocess.Popen(
+                ["bash", "-c", script, "bash", CALLER_SH],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.addCleanup(lambda: proc.poll() is None and proc.kill())
+            line = proc.stdout.readline()
+            self.assertEqual(line, b"READY\n")
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            rc = proc.wait(timeout=15)
+            self.assertEqual(rc, 143)
+            self.assertTrue(os.path.isfile(marker))
+
 
 if __name__ == "__main__":
     unittest.main()

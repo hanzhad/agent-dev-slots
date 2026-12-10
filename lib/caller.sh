@@ -103,7 +103,7 @@ caller_lifeline_start() {
 
   CALLER_INTERRUPTED=0
   CALLER_LIFELINE_ACTIVE=1
-  trap 'CALLER_INTERRUPTED=1' USR1 TERM INT HUP
+  trap 'CALLER_INTERRUPTED=1' USR1 TERM INT HUP PIPE
 
   (
     trap 'exit 0' TERM INT HUP
@@ -134,7 +134,7 @@ caller_lifeline_stop() {
     CALLER_DEAD_FILE=""
   fi
   if (( ! CALLER_ABORTING )); then
-    trap - USR1 TERM INT HUP
+    trap - USR1 TERM INT HUP PIPE
   fi
 }
 
@@ -163,7 +163,7 @@ caller_resume_restore() {
 caller_abort() {
   (( CALLER_ABORTING )) && return 0
   CALLER_ABORTING=1
-  trap '' USR1 TERM INT HUP
+  trap '' USR1 TERM INT HUP PIPE
   caller_lifeline_stop
   (( LOCK_HELD )) && lock_release
   if (( AGENT_TOKEN_LOCK_HELD )); then
@@ -275,7 +275,7 @@ caller_run_interruptible() {
     fi
     trap '(( LOCK_HELD )) && lock_release; (( AGENT_TOKEN_LOCK_HELD )) && rm -f "$AGENT_TOKEN_LOCK"' EXIT
     trap 'exit 143' TERM INT HUP
-    trap - USR1
+    trap - USR1 PIPE
     "$@"
   ) &
   CALLER_CHILD_PID=$!

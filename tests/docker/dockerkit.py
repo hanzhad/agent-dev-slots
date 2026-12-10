@@ -218,7 +218,13 @@ class RealEngineCase(unittest.TestCase):
         while True:
             res = self.inside("test", "-f", env_path, check=False)
             if res.returncode == 0:
-                return
+                try:
+                    with socket.create_connection(("127.0.0.1", self.ssh_port), timeout=1.0) as sock:
+                        sock.settimeout(1.0)
+                        if sock.recv(64).startswith(b"SSH-"):
+                            return
+                except OSError:
+                    pass
             if time.monotonic() >= deadline:
                 raise AssertionError(
                     f"engine container {self.name} did not finish entrypoint init within {timeout}s: {res.stderr}"

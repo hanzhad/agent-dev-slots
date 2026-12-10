@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unprivileged helper containers (--user <uid> --cap-drop ALL) pass straight through.
-if [ "$(id -u)" != 0 ]; then
+# Unprivileged helper containers (--user <uid> --cap-drop ALL) and explicit one-shot helper commands pass straight through.
+if [ "$(id -u)" != 0 ] || { [ $# -gt 0 ] && [ "$*" != "dev-container schedule run" ]; }; then
   exec "$@"
 fi
 
@@ -170,11 +170,6 @@ chmod 0600 "$ssh_env"
   done
 } >"$prof_env"
 chmod 0644 "$prof_env"
-
-# If invoked with a custom command other than the default schedule, run it as ENGINE_USER.
-if [ $# -gt 0 ] && [ "$*" != "dev-container schedule run" ]; then
-  exec su-exec "$ENGINE_USER" "$@"
-fi
 
 git config --system --add safe.directory '*'
 

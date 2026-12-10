@@ -476,6 +476,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
         path = self.checkout(self.projects, "inside")
         lock = os.path.join(self.state, "lock")
         write(lock, "")
+        sched_pid = int(self.inside("sh", "-c", "pgrep -f 'schedule run' | head -n 1").stdout.strip())
         reservation = os.path.join(self.state, "leases", "demo-slot-1.json")
         write(
             reservation,
@@ -488,7 +489,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
                     "ssh_port": 0,
                     "owner": "-",
                     "setup": "creating",
-                    "pid": 1,
+                    "pid": sched_pid,
                     "boot_id": boot_before,
                 }
             ),
@@ -510,7 +511,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
     def test_thin_commands_run_in_the_same_container_as_the_running_schedule(self):
         self.wait_for_stamp("fast")
         schedule_boot = self.wait_for_boot_id()
-        ns_before = self.inside("readlink", "/proc/1/ns/pid").stdout.strip()
+        ns_before = self.inside("readlink", "/proc/1/ns/pid", user="0").stdout.strip()
         os.remove(os.path.join(self.state, "boot-id"))
 
         path = self.checkout(self.projects, "inside")
@@ -518,7 +519,7 @@ class ScheduleInTheEngineContainer(RealEngineCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_boot_id(), schedule_boot)
-        self.assertEqual(self.inside("readlink", "/proc/1/ns/pid").stdout.strip(), ns_before)
+        self.assertEqual(self.inside("readlink", "/proc/1/ns/pid", user="0").stdout.strip(), ns_before)
 
 
 def _free_port():

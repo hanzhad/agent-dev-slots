@@ -4,6 +4,7 @@
 set -eu
 
 name=${DEV_CONTAINER_ENGINE_NAME:-dev-container}
+exec_user=$(id -u)
 
 # The command that runs this (scripts/dev-container-global) names itself, so usage
 # and next steps say `dev-container`, not this script's path.
@@ -142,11 +143,11 @@ if [ "${1:-}" = "get" ]; then
       get_rc=0
       if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
         # shellcheck disable=SC2086
-        docker exec -i $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        docker exec -i -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container get "$get_slot" --stdout "$get_src" "$@" >"$get_tmp" || get_rc=$?
       else
         # shellcheck disable=SC2086
-        docker exec -i $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        docker exec -i -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           "$name" dev-container get "$get_slot" --stdout "$get_src" "$@" >"$get_tmp" || get_rc=$?
       fi
       if [ "$get_rc" -ne 0 ]; then
@@ -172,11 +173,11 @@ if [ "${1:-}" = "expose" ]; then
     exp_rc=0
     if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
       # shellcheck disable=SC2086
-      exp_plan=$(docker exec -i $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+      exp_plan=$(docker exec -i -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
         -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container expose-plan "$@") || exp_rc=$?
     else
       # shellcheck disable=SC2086
-      exp_plan=$(docker exec -i $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+      exp_plan=$(docker exec -i -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
         "$name" dev-container expose-plan "$@") || exp_rc=$?
     fi
     if [ "$exp_rc" -ne 0 ]; then
@@ -231,10 +232,10 @@ fi
 if [ "${1:-}" = "put" ]; then
   if [ "${3:-}" = "--stdin" ]; then
     if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
-      exec docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+      exec docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
         -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container "$@"
     fi
-    exec docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+    exec docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
       "$name" dev-container "$@"
   elif [ $# -eq 4 ]; then
     slot="$2"
@@ -250,19 +251,19 @@ if [ "${1:-}" = "put" ]; then
     esac
     if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
       if [ -d "$src" ]; then
-        tar -C "$src" -cf - . | docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        tar -C "$src" -cf - . | docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container put "$slot" --stdin-tar "$dst"
       else
-        docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container put "$slot" --stdin "$dst" <"$src"
       fi
       exit $?
     else
       if [ -d "$src" ]; then
-        tar -C "$src" -cf - . | docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        tar -C "$src" -cf - . | docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           "$name" dev-container put "$slot" --stdin-tar "$dst"
       else
-        docker exec -i -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+        docker exec -i -u "$exec_user" -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
           "$name" dev-container put "$slot" --stdin "$dst" <"$src"
       fi
       exit $?
@@ -272,9 +273,9 @@ fi
 
 if [ -n "${CLAUDE_CODE_HOST_SESSION_ID+set}" ]; then
   # shellcheck disable=SC2086
-  exec docker exec -i $tty $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+  exec docker exec -i $tty -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
     -e CLAUDE_CODE_HOST_SESSION_ID "$name" dev-container "$@"
 fi
 # shellcheck disable=SC2086
-exec docker exec -i $tty $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
+exec docker exec -i $tty -u "$exec_user" $cli_env -e "DEV_CONTAINER_CALLER_PWD=$here" -e "DEV_CONTAINER_CALLER=$caller" \
   "$name" dev-container "$@"

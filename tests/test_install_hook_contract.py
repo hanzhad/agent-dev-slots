@@ -92,8 +92,8 @@ class InstallHookInAVolumeSlot(DevContainerTestCase):
         self.assertTrue(os.path.isfile(built), "acquire never built the image")
 
     def test_the_engines_overlay_variables_are_not_set(self):
-        _, seen = self._seen(self._acquire_with_hook())
-        self.assertEqual(seen["SLOT_WORKSPACE_VOLUME"], "UNSET")
+        name, seen = self._seen(self._acquire_with_hook())
+        self.assertEqual(seen["SLOT_WORKSPACE_VOLUME"], self.harness.volume_name(name))
         self.assertEqual(seen["SLOT_ENV_FILE"], "UNSET")
         self.assertEqual(seen["SLOT_GH_TOKEN"], "UNSET")
 

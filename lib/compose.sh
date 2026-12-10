@@ -374,11 +374,16 @@ install_slot() {
     echo "▸ installing dependencies into '$proj'"
   fi
   local ws="${dir:-slot-workspace}"
+  local -a extra_env=()
+  if [[ -z "$dir" ]]; then
+    local wsvol; wsvol=$(slot_volume_of "$proj")
+    extra_env+=(SLOT_WORKSPACE_VOLUME="$wsvol")
+  fi
   ensure_buildkit_env
   # The hook runs on the host with no forge credential: scrub the token names
   # the engine and gh read, whatever the caller's shell holds.
   local -a scrub=(-u GH_TOKEN -u GITHUB_TOKEN)
-  env "${scrub[@]}" ${store[@]+"${store[@]}"} WORKSPACE_DIR="$ws" COMPOSE_PROJECT_NAME="$proj" \
+  env "${scrub[@]}" ${store[@]+"${store[@]}"} ${extra_env[@]+"${extra_env[@]}"} WORKSPACE_DIR="$ws" COMPOSE_PROJECT_NAME="$proj" \
     bash "$installer" \
     || die "installing dependencies into '$proj' failed — the reason is above this line."
 }

@@ -80,6 +80,12 @@ class AdoptLeavesNoLauncher(AdoptTestCase):
         checkout, _ = self.adopted()
         self.assertFalse(os.path.exists(self.start_script(checkout)))
 
+    def test_in_engine_volume_mode_it_does_not_leak_client_cli_clone_into_start_script(self):
+        checkout, _ = self.adopted(DEV_CONTAINER_PROJECTS_MODE="volume", **FACTS)
+        path = self.start_script(checkout)
+        if os.path.exists(path):
+            self.assertNotIn(CLONE, read_text(path))
+
     def test_a_start_script_the_project_already_has_is_never_touched(self):
         checkout = self.make_checkout(name="own-start-app")
         self.add_devcontainer_compose(checkout)

@@ -56,8 +56,12 @@ slot_is_ours() {
       local o p
       o=$(docker volume inspect "$v" --format '{{index .Labels "dev-container.origin"}}' 2>/dev/null || true)
       p=$(docker volume inspect "$v" --format '{{index .Labels "dev-container.project"}}' 2>/dev/null || true)
-      [[ "$p" == "$SLOT_PROJECT_PREFIX" ]] || return 1
-      [[ -z "$origin_url" || "$o" == "$origin_url" ]]
+      if [[ -n "$p" ]]; then
+        [[ "$p" == "$SLOT_PROJECT_PREFIX" ]] || return 1
+        [[ -z "$origin_url" || "$o" == "$origin_url" ]]
+      else
+        sid_is_this_projects "$sid"
+      fi
       ;;
     dir:*)
       local dir="${spec#dir:}"
@@ -138,6 +142,14 @@ our_slot_ids() {
         [[ -d "$d" ]] || continue
         sid=$(slot_id_of "${d%/}")
         if slot_is_ours "$sid"; then echo "$sid"; fi
+      done
+    fi
+    if [[ -d "${STATE:-}/leases" ]]; then
+      local lf sid
+      for lf in "$STATE/leases"/*.json; do
+        [[ -f "$lf" ]] || continue
+        sid=$(basename "$lf" .json)
+        if slot_exists "$sid" && slot_is_ours "$sid"; then echo "$sid"; fi
       done
     fi
   } | sort -u
@@ -717,11 +729,46 @@ create_slot() {
   echo "▸ cloning the main checkout into $vol"
   local engine_image="${DEV_CONTAINER_ENGINE_IMAGE:-dev-container-engine:local}"
   local clone_owner="${CONTAINER_UID:-1000}:${CONTAINER_GID:-1000}"
-  docker run --rm --network none --user 0 \
-      -v "$vol:/workspace" -v "$repo_root:/src:ro" \
+  local stage
+  stage=$(mktemp -d) || die "could not create staging directory for '$proj'."
+  if [[ -d "$repo_root/.git" ]]; then
+    tar -C "$repo_root" -cf - .git | tar -C "$stage" -xpf - \
+      || { rm -rf "$stage"; die "staging git history for '$proj' failed — the reason is above this line."; }
+  elif [[ -f "$repo_root/.git" ]]; then
+    git clone --quiet --no-hardlinks --no-checkout "$repo_root" "$stage/.dev-container-clone" \
+      && mv "$stage/.dev-container-clone/.git" "$stage/.git" \
+      && rmdir "$stage/.dev-container-clone" \
+      || { rm -rf "$stage"; die "staging worktree git history for '$proj' failed — the reason is above this line."; }
+  else
+    rm -rf "$stage"
+    die "cannot create '$proj': $repo_root has no .git directory or worktree file."
+  fi
+  if [[ -d "$repo_root/$COMPOSE_DIR" ]]; then
+    copy_devcontainer_dir "$repo_root" "$stage" \
+      || { rm -rf "$stage"; die "staging $COMPOSE_DIR for '$proj' failed — the reason is above this line."; }
+  fi
+  if [[ -f "$repo_root/project.env" ]]; then
+    cp "$repo_root/project.env" "$stage/project.env"
+  fi
+  if [[ -f "$repo_root/bin/dev-container" ]]; then
+    mkdir -p "$stage/bin"
+    cp "$repo_root/bin/dev-container" "$stage/bin/dev-container"
+  fi
+  local -a stage_items=()
+  local item
+  for item in .git "$COMPOSE_DIR" project.env bin; do
+    [[ -e "$stage/$item" ]] && stage_items+=("$item")
+  done
+  tar -C "$stage" -cf "$stage.tar" "${stage_items[@]}" \
+    || { rm -rf "$stage" "$stage.tar"; die "packing staging archive for '$proj' failed — the reason is above this line."; }
+  local clone_rc=0
+  docker run --rm -i --network none --user 0 \
+      -v "$vol:/workspace" \
       "$engine_image" sh -c \
-      'set -e; ws=$1; origin=$2; user=$3; cat_excludes=${6-}; git config --global --add safe.directory "*"; git clone --quiet --no-hardlinks --no-checkout /src "$ws/.dev-container-clone"; mv "$ws/.dev-container-clone/.git" "$ws/.git"; rmdir "$ws/.dev-container-clone"; git -C "$ws" remote set-url origin "$origin"; git -C "$ws" reset --quiet --hard; git -C "$ws" config --local core.checkStat minimal; [ ! -d "/src/$5" ] || [ -d "$ws/$5" ] || { set -f; tar -C /src -cf - $4 "$5" | tar -C "$ws" -xpf -; set +f; }; [ ! -f /src/project.env ] || [ -f "$ws/project.env" ] || cp /src/project.env "$ws/project.env"; [ ! -f /src/bin/dev-container ] || [ -f "$ws/bin/dev-container" ] || { mkdir -p "$ws/bin"; cp /src/bin/dev-container "$ws/bin/dev-container"; }; exclude=$(git -C "$ws" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || git -C "$ws" rev-parse --git-path info/exclude 2>/dev/null || echo "$ws/.git/info/exclude"); case "$exclude" in /*) ;; *) exclude="$ws/$exclude" ;; esac; mkdir -p "$(dirname "$exclude")"; for p in "/$5/" "/project.env" "/bin/dev-container"; do grep -Fxq "$p" "$exclude" 2>/dev/null || echo "$p" >>"$exclude"; done; for cp in $cat_excludes; do [ -n "$cp" ] || continue; grep -Fxq "/$cp" "$exclude" 2>/dev/null || printf "/%s\n" "$cp" >>"$exclude"; done; mounts=$(awk -v ws="$ws/" "index(\$5, ws) == 1 { print \$5 }" /proc/self/mountinfo); set --; for m in $mounts; do set -- "$@" -path "$m" -prune -o; done; find "$ws" "$@" -exec chown -h "$user" {} +' sh "/workspace" "$origin_url" "$clone_owner" "$(devcontainer_exclude_words "$repo_root")" "$COMPOSE_DIR" "$excludes_sp" \
-    || die "cloning into '$proj' failed — the reason is above this line."
+      'set -e; ws=$1; origin=$2; user=$3; cat_excludes=${5-}; src=$(mktemp -d); trap "rm -rf \"$src\"" EXIT; tar -C "$src" -xpf -; git config --global --add safe.directory "*"; git clone --quiet --no-hardlinks --no-checkout "$src" "$ws/.dev-container-clone"; mv "$ws/.dev-container-clone/.git" "$ws/.git"; rmdir "$ws/.dev-container-clone"; git -C "$ws" remote set-url origin "$origin"; git -C "$ws" reset --quiet --hard; git -C "$ws" config --local core.checkStat minimal; [ ! -d "$src/$4" ] || [ -d "$ws/$4" ] || { tar -C "$src" -cf - "$4" | tar -C "$ws" -xpf -; }; [ ! -f "$src/project.env" ] || [ -f "$ws/project.env" ] || cp "$src/project.env" "$ws/project.env"; [ ! -f "$src/bin/dev-container" ] || [ -f "$ws/bin/dev-container" ] || { mkdir -p "$ws/bin"; cp "$src/bin/dev-container" "$ws/bin/dev-container"; }; exclude=$(git -C "$ws" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null || git -C "$ws" rev-parse --git-path info/exclude 2>/dev/null || echo "$ws/.git/info/exclude"); case "$exclude" in /*) ;; *) exclude="$ws/$exclude" ;; esac; mkdir -p "$(dirname "$exclude")"; for p in "/$4/" "/project.env" "/bin/dev-container"; do grep -Fxq "$p" "$exclude" 2>/dev/null || echo "$p" >>"$exclude"; done; for cp in $cat_excludes; do [ -n "$cp" ] || continue; grep -Fxq "/$cp" "$exclude" 2>/dev/null || printf "/%s\n" "$cp" >>"$exclude"; done; mounts=$(awk -v ws="$ws/" "index(\$5, ws) == 1 { print \$5 }" /proc/self/mountinfo); set --; for m in $mounts; do set -- "$@" -path "$m" -prune -o; done; find "$ws" "$@" -exec chown -h "$user" {} +' sh "/workspace" "$origin_url" "$clone_owner" "$COMPOSE_DIR" "$excludes_sp" < "$stage.tar" \
+    || clone_rc=$?
+  rm -rf "$stage" "$stage.tar"
+  (( clone_rc == 0 )) || die "cloning into '$proj' failed — the reason is above this line."
 
   apply_checkout_git_identity "$proj"
 
@@ -877,13 +924,22 @@ finish_acquire() {
   effective_idle=$(lease_effective_idle_limit "$IDLE_LIMIT" "$idle_limit")
   echo "  it has no term: it stays live while it is in use — a '$CALLER run $name -- <cmd>', or container CPU, within $(fmt_duration "$effective_idle")."
   echo "  the shared key no longer opens this slot — only $key does."
-  echo "  ssh -i $key -p $ssh_port node@localhost"
-  echo "           first connect asks to accept the host key — do it from here."
-  echo "           if ssh refuses with a changed host key, clear the old one on your machine first:"
-  echo "    ssh-keygen -R '[localhost]:$ssh_port'"
-  echo
-  echo "  paste into an agent tool's ssh target config:"
-  cat <<JSON
+  if [[ "${DEV_CONTAINER_PROJECTS_MODE:-}" == "volume" ]]; then
+    echo "  run commands inside the slot with: $CALLER run $name -- <cmd>"
+    cat <<JSON
+  {
+    "id": "$slot_id",
+    "name": "$SLOT_PROJECT_PREFIX slot: $name"
+  }
+JSON
+  else
+    echo "  ssh -i $key -p $ssh_port node@localhost"
+    echo "           first connect asks to accept the host key — do it from here."
+    echo "           if ssh refuses with a changed host key, clear the old one on your machine first:"
+    echo "    ssh-keygen -R '[localhost]:$ssh_port'"
+    echo
+    echo "  paste into an agent tool's ssh target config:"
+    cat <<JSON
   {
     "id": "$slot_id",
     "name": "$SLOT_PROJECT_PREFIX slot: $name",
@@ -893,6 +949,7 @@ finish_acquire() {
     "sshKey": "$key"
   }
 JSON
+  fi
 
   allow_hosts_report "$slot_id"
 

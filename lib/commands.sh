@@ -735,10 +735,16 @@ cmd_restart() {
   if ! slot_exists "$proj"; then
     die "no slot directory at $dir — 'restart' only revives a slot that still exists. To create one: $CALLER acquire --for <holder>"
   fi
+  if [[ "${DEV_CONTAINER_PROJECTS_MODE:-}" == "volume" && "$(spec_of "$proj")" == dir:* ]]; then
+    die "'$name' is a legacy dir:* slot, which is not allowed when DEV_CONTAINER_PROJECTS_MODE=volume."
+  fi
   [[ -d "$dir" ]] || dir=""
   if [[ ! -f "$(compose_file_of)" ]]; then
     die "no $(compose_file_of) — every slot is composed from the main checkout's $COMPOSE_DIR/, and this checkout has none."
   fi
+  preflight_reset
+  contract_problems "$repo_root" "$COMPOSE_DIR" "$COMPOSE_FILES" "$SLOT_PORT_NAMES" "${LIVE_SERVICE:-}"
+  (( ${#PF_WHAT[@]} == 0 )) || preflight_fail
 
   local fresh_env=0
   [[ -f "$(slot_env_file_of "$proj")" ]] || fresh_env=1
@@ -774,10 +780,14 @@ cmd_restart() {
 
   echo
   echo "slot '$name' back up: $target"
-  echo "  the host key is new — sshd's key volume is per compose project, and a"
-  echo "  container recreated from scratch generates a fresh one. Clear the old one"
-  echo "  before connecting, or ssh refuses with \"REMOTE HOST IDENTIFICATION HAS CHANGED\":"
-  echo "    ssh-keygen -R '[localhost]:$(slot_port "$target" "$PRIMARY_PORT")'"
+  if [[ "${DEV_CONTAINER_PROJECTS_MODE:-}" == "volume" ]]; then
+    echo "  run commands inside the slot with: $CALLER run $name -- <cmd>"
+  else
+    echo "  the host key is new — sshd's key volume is per compose project, and a"
+    echo "  container recreated from scratch generates a fresh one. Clear the old one"
+    echo "  before connecting, or ssh refuses with \"REMOTE HOST IDENTIFICATION HAS CHANGED\":"
+    echo "    ssh-keygen -R '[localhost]:$(slot_port "$target" "$PRIMARY_PORT")'"
+  fi
 }
 
 workdir_of() {

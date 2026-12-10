@@ -31,6 +31,7 @@ START
 
 adopt_seed_start_script() {
   local root="$1" compose_dir="$2" clone="${DEV_CONTAINER_CLI_CLONE:-}" dir path
+  [[ "${DEV_CONTAINER_PROJECTS_MODE:-}" != "volume" ]] || return 0
   [[ "$clone" == /* && "$clone" != *"'"* ]] || return 0
   [[ -n "$compose_dir" && "$compose_dir" != "." ]] || return 0
   dir="$root/${compose_dir%/}"

@@ -215,16 +215,17 @@ class RealEngineCase(unittest.TestCase):
     def _wait_until_ready(self, timeout=15.0):
         deadline = time.monotonic() + timeout
         env_path = os.path.join(self.home, ".ssh", "environment")
+        probe = (
+            "import os, socket, sys\n"
+            "if not os.path.isfile(sys.argv[1]): sys.exit(1)\n"
+            "with socket.create_connection(('127.0.0.1', 2222), timeout=1.0) as s:\n"
+            "    s.settimeout(1.0)\n"
+            "    sys.exit(0 if s.recv(64).startswith(b'SSH-') else 1)\n"
+        )
         while True:
-            res = self.inside("test", "-f", env_path, check=False)
+            res = self.inside("python3", "-c", probe, env_path, check=False)
             if res.returncode == 0:
-                try:
-                    with socket.create_connection(("127.0.0.1", self.ssh_port), timeout=1.0) as sock:
-                        sock.settimeout(1.0)
-                        if sock.recv(64).startswith(b"SSH-"):
-                            return
-                except OSError:
-                    pass
+                return
             if time.monotonic() >= deadline:
                 raise AssertionError(
                     f"engine container {self.name} did not finish entrypoint init within {timeout}s: {res.stderr}"

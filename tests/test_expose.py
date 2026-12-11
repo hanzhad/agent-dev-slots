@@ -771,6 +771,112 @@ PATH="{self.remote_bin}:$ORIG_ENGINE_PATH" DEV_CONTAINER_PROJECTS_ROOT="{remote_
         err = proc.stderr.read()
         self.assertEqual(rc, 0, err.decode())
 
+    def test_expose_hold_preserves_target_reply_after_client_half_close(self):
+        self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
+        acq = self.harness.run("acquire", "--for", "half-close", "--as", "Agent [hc]")
+        self.assertEqual(acq.returncode, 0, acq.stderr.decode())
+        name = self.harness.acquired_slot_name(acq)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv_port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def serve_after_eof():
+            srv.settimeout(0.2)
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    chunks = []
+                    while True:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    conn.sendall(b"REPLY:" + b"".join(chunks))
+
+        srv_thread = threading.Thread(target=serve_after_eof, daemon=True)
+        srv_thread.start()
+        self.addCleanup(lambda: (stop_ev.set(), srv.close()))
+
+        orig_docker = shutil.which("docker", path=self.harness._env(None)["PATH"])
+        stub_bin = os.path.join(self.harness.tmp, "hc-stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        docker_stub = (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"exec\" ] && [ \"$2\" = \"-i\" ] && [ \"$3\" = \"fake-helper-cid\" ]; then\n"
+            "  shift 3\n"
+            "  exec \"$@\"\n"
+            "fi\n"
+            "case \"$*\" in\n"
+            "  *\"dev-container.expose-sid=\"*) echo fake-helper-cid; exit 0 ;;\n"
+            "  *\"{{.Config.Image}}\"*) echo alpine:latest; exit 0 ;;\n"
+            "  *\"fake-helper-cid\"*) exit 0 ;;\n"
+            "esac\n"
+            f'exec "{orig_docker}" "$@"\n'
+        )
+        self._write_exe(os.path.join(stub_bin, "docker"), docker_stub)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            bridge_port = probe_sock.getsockname()[1]
+
+        env = self.harness._env(None)
+        env["PATH"] = stub_bin + os.pathsep + env["PATH"]
+        proc = subprocess.Popen(
+            [self.harness.script, "expose-hold", name, str(srv_port), "--bridge-port", str(bridge_port)],
+            cwd=self.harness.fixture_repo,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe and not pipe.closed:
+                    pipe.close()
+
+        self.addCleanup(cleanup_proc)
+
+        def can_connect():
+            if proc.poll() is not None:
+                raise AssertionError(f"expose-hold exited early ({proc.returncode}): {proc.stderr.read().decode()}")
+            try:
+                with socket.create_connection(("127.0.0.1", bridge_port), timeout=0.5):
+                    return True
+            except OSError:
+                return False
+
+        wait_until(can_connect, timeout=10.0, interval=0.05, message="expose-hold never opened bridge_port")
+
+        with socket.create_connection(("127.0.0.1", bridge_port), timeout=3.0) as client:
+            client.settimeout(3.0)
+            client.sendall(b"half-close-payload")
+            client.shutdown(socket.SHUT_WR)
+            reply_chunks = []
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                reply_chunks.append(chunk)
+            self.assertEqual(b"".join(reply_chunks), b"REPLY:half-close-payload")
+
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        err = proc.stderr.read()
+        self.assertEqual(rc, 0, err.decode())
+
 
 if __name__ == "__main__":
     unittest.main()

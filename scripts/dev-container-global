@@ -1,13 +1,8 @@
 #!/bin/sh
 # The one `dev-container` command. Put it on PATH (scripts/install-cli.sh) and run
-# it from anywhere inside a connected project: it checks that the directory is in
-# a project (a project.env here or in a parent) and forwards the call to the
-# engine exactly as scripts/dev-container-thin does. A project carries no launcher.
-# Needs docker and sh, nothing else; runs on Linux, macOS and inside WSL.
-#
-# On Windows the shim (scripts/install-cli.ps1) runs this inside WSL and hands over
-# the Windows directory in DEV_CONTAINER_WINDOWS_CWD; it is mapped with wslpath
-# when it is inside a project, and the working directory is used otherwise.
+# it from anywhere: it forwards the call over unified SSH to DEV_CONTAINER_SSH_TARGET
+# (default dev-engine) via scripts/dev-container-thin without requiring client project.env.
+# Needs ssh and sh, nothing else; runs on Linux, macOS, and Windows Git-for-Windows sh.exe.
 set -eu
 
 unset DEV_CONTAINER_CLI_STATE DEV_CONTAINER_CLI_CLONE DEV_CONTAINER_CLI_FOUND
@@ -29,38 +24,6 @@ real_file() {
   printf '%s/%s\n' "$rf_dir" "$(basename "$rf_path")"
 }
 
-# The nearest directory, from $1 upwards, that holds a project.env.
-project_root() {
-  pr_dir=$1
-  while :; do
-    if [ -f "$pr_dir/project.env" ]; then
-      printf '%s\n' "$pr_dir"
-      return 0
-    fi
-    [ "$pr_dir" != / ] || return 1
-    pr_dir=$(dirname "$pr_dir")
-  done
-}
-
-# Verbs that act on the project the caller is in. The others name no project (adopt
-# connects one, acquire connects it when it must, status and doctor report), and
-# an unknown verb is left for the engine to refuse with its usage.
-needs_project() {
-  case ${1:-} in
-    release | park | list | resume | evict | up | down | restart | run | put | get | expose | fs | install | db-target) return 0 ;;
-    reap) [ "${2:-}" != --all ] ;;
-    *) return 1 ;;
-  esac
-}
-
-wants_help() {
-  for wh_arg in "$@"; do
-    [ "$wh_arg" != -- ] || return 1
-    [ "$wh_arg" != --help ] || return 0
-  done
-  return 1
-}
-
 case $0 in
   */*) self=$0 ;;
   *) self=$(command -v -- "$0") ;;
@@ -74,25 +37,6 @@ thin=$clone/scripts/dev-container-thin
 }
 
 win=${DEV_CONTAINER_WINDOWS_CWD:-}
-if [ -n "$win" ] && command -v wslpath >/dev/null 2>&1; then
-  mapped=$(wslpath -u "$win" 2>/dev/null) || mapped=
-  if [ -n "$mapped" ] && [ -d "$mapped" ]; then
-    mapped=$(cd "$mapped" && pwd -P)
-    if project_root "$mapped" >/dev/null; then
-      cd "$mapped"
-    fi
-  fi
-fi
-
-here=$(pwd -P)
-if needs_project "$@" && ! wants_help "$@" && ! project_root "$here" >/dev/null; then
-  {
-    echo "dev-container: no project.env in $here or in any directory above it, so this is not a connected project."
-    if [ -n "$win" ]; then printf '  (the Windows directory %s is not inside one either)' "$win"; echo; fi
-    echo "  Connect a checkout with: dev-container adopt <dir>"
-  } >&2
-  exit 1
-fi
 
 # doctor reports these; adopt and acquire (which connects a checkout on its own) use them
 # to say how to install the command when it is not on PATH.

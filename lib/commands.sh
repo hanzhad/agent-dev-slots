@@ -715,6 +715,58 @@ cmd_evict() {
   rm -f "$(lease_token_file_of "$sid")"
 }
 
+cmd_set_remote() {
+  local raw_url=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -*) die "set-remote: unknown flag '$1'" ;;
+      *)
+        [[ -z "$raw_url" ]] || die "set-remote: unexpected argument '$1'"
+        raw_url="$1"
+        ;;
+    esac
+    shift
+  done
+  [[ -n "$raw_url" ]] || die "Usage: $CALLER set-remote <url>"
+
+  local norm_url
+  norm_url=$(normalize_git_remote_url "$raw_url")
+
+  idle_limit_load
+  local lf pf sid
+  for lf in "$STATE/leases/"*.json; do
+    [[ -e "$lf" ]] || continue
+    sid=$(basename "$lf" .json)
+    sid_is_this_projects "$sid" || continue
+    if lease_is_live "$lf"; then
+      die "refusing set-remote: '$sid' has a live lease — release all slots first."
+    fi
+  done
+  for pf in "$STATE/parked/"*.json; do
+    [[ -e "$pf" ]] || continue
+    sid=$(basename "$pf" .json)
+    sid_is_this_projects "$sid" || continue
+    die "refusing set-remote: '$sid' is parked — unpark or release all slots first."
+  done
+
+  local i vol spec
+  for (( i = 1; i <= SLOT_INDEX_CEILING; i++ )); do
+    sid=$(slot_id_of "slot-$i")
+    vol=$(slot_volume_of "$sid")
+    spec=$(spec_of "$sid")
+    if [[ -n "$spec" ]] || docker volume inspect "$vol" >/dev/null 2>&1 || [[ -d "$slots_dir/slot-$i" ]]; then
+      teardown_dir "$slots_dir/slot-$i" "$sid" || die "failed to remove unleased slot '$sid' before set-remote."
+    fi
+  done
+
+  if git -C "$repo_root" remote get-url origin >/dev/null 2>&1; then
+    git -C "$repo_root" remote set-url origin "$norm_url"
+  else
+    git -C "$repo_root" remote add origin "$norm_url"
+  fi
+  echo "origin set to $norm_url"
+}
+
 cmd_restart() {
   local name="$1"; shift || true
   [[ -n "$name" ]] || usage
@@ -772,6 +824,7 @@ cmd_restart() {
   fi
 
   echo "▸ starting compose project '$proj' on $(ports_summary "$target")"
+  expose_cleanup_slot_helpers "$proj"
   slot_compose "$dir" "$proj" up -d
   sweep_dangling_slot_images "$proj"
 

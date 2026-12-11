@@ -11,7 +11,7 @@ import unittest
 if os.path.dirname(__file__) not in sys.path:
     sys.path.insert(0, os.path.dirname(__file__))
 
-from engine_stub import FAKE_DOCKER, FORBIDDEN_TOOLS, FORBIDDEN_STUB, option_values
+from engine_stub import FORBIDDEN_STUB, SSH_FORBIDDEN_TOOLS
 from harness import (
     DevContainerTestCase,
     PROJECT_PREFIX,
@@ -351,50 +351,39 @@ class TestSlotGetThinAndGlobal(DevContainerTestCase):
         super().setUp()
         self.harness.build_fixture_repo(with_parent_env=MAIN_ENV)
         self.fake_bin = os.path.join(self.harness.tmp, "thin-fake-bin")
+        self.remote_bin = os.path.join(self.harness.tmp, "remote-bin")
         os.makedirs(self.fake_bin, exist_ok=True)
-        self.docker_log = os.path.join(self.harness.tmp, "thin-docker.log")
+        os.makedirs(self.remote_bin, exist_ok=True)
+        self.ssh_log = os.path.join(self.harness.tmp, "thin-ssh.log")
+        self.dc_log = os.path.join(self.harness.tmp, "thin-dc.log")
         self.forbidden_log = os.path.join(self.harness.tmp, "thin-forbidden.log")
 
-        for tool in FORBIDDEN_TOOLS:
+        for tool in SSH_FORBIDDEN_TOOLS:
             self._write_exe(os.path.join(self.fake_bin, tool), FORBIDDEN_STUB)
 
-        docker_wrapper = """#!/bin/sh
-{ echo "@@CALL@@"; for a in "$@"; do printf '%s\\n' "$a"; done; } >> "${FAKE_DOCKER_LOG:?}"
-case "$1" in
-  inspect)
-    case "$*" in
-      *Running*) echo "true" ;;
-      *Status*) echo "running" ;;
-      *) echo '[{"State":{"Running":true,"Status":"running"}}]' ;;
-    esac
-    exit 0 ;;
-  ps)
-    echo "${FAKE_DOCKER_NAME:-dev-container}"
-    exit 0 ;;
-  exec)
-    shift
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        -i|-t|-it|-ti|--interactive|--tty) shift ;;
-        -e|--env)
-          export "$2"
-          shift 2 ;;
-        -e=*|--env=*)
-          export "${1#*=}"
-          shift ;;
-        -*) shift ;;
-        *)
-          shift
-          if [ "${1:-}" = "dev-container" ]; then shift; fi
-          break ;;
-      esac
-    done
-    PATH="$ORIG_ENGINE_PATH" exec bash "$ENGINE_SCRIPT" "$@"
-    ;;
-esac
-exit 0
+        dc_wrapper = f"""#!/bin/sh
+{{ echo "@@DC@@"; for a in "$@"; do printf '%s\\n' "$a"; done; }} >> "{self.dc_log}"
+PATH="$ORIG_ENGINE_PATH" exec bash "$ENGINE_SCRIPT" "$@"
 """
-        self._write_exe(os.path.join(self.fake_bin, "docker"), docker_wrapper)
+        self._write_exe(os.path.join(self.remote_bin, "dev-container"), dc_wrapper)
+
+        remote_projects = os.path.dirname(self.harness.fixture_repo)
+        ssh_wrapper = f"""#!/bin/sh
+{{ echo "@@CALL@@"; for a in "$@"; do printf '%s\\n' "$a"; done; }} >> "${{FAKE_SSH_LOG:?}}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -t|-T|-N|-q|-v|-4|-6) shift ;;
+    -o|-i|-p|-l|-L|-F|-W|-J) shift 2 ;;
+    -o*|-i*|-p*|-l*|-L*|-F*) shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+[ "$#" -gt 0 ] && shift
+PATH="{self.remote_bin}:$ORIG_ENGINE_PATH" DEV_CONTAINER_PROJECTS_ROOT="{remote_projects}" exec /bin/sh -c "$*"
+"""
+        self._write_exe(os.path.join(self.fake_bin, "ssh"), ssh_wrapper)
 
         self.outside_dir = tempfile.mkdtemp(prefix="outside-get-")
         self.addCleanup(shutil.rmtree, self.outside_dir, ignore_errors=True)
@@ -412,7 +401,7 @@ exit 0
         env["ORIG_ENGINE_PATH"] = engine_env["PATH"]
         env["ENGINE_SCRIPT"] = self.harness.script
         env["PATH"] = self.fake_bin + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
-        env["FAKE_DOCKER_LOG"] = self.docker_log
+        env["FAKE_SSH_LOG"] = self.ssh_log
         env["FAKE_FORBIDDEN_LOG"] = self.forbidden_log
         return env
 
@@ -439,13 +428,19 @@ exit 0
                 os.close(master)
         return res
 
-    def _exec_calls(self):
-        if not os.path.isfile(self.docker_log):
+    def _ssh_calls(self):
+        if not os.path.isfile(self.ssh_log):
             return []
-        with open(self.docker_log, encoding="utf-8") as handle:
+        with open(self.ssh_log, encoding="utf-8") as handle:
             blocks = handle.read().split("@@CALL@@\n")
-        calls = [b.splitlines() for b in blocks if b.strip()]
-        return [c for c in calls if c and c[0] == "exec"]
+        return [b.splitlines() for b in blocks if b.strip()]
+
+    def _dc_calls(self):
+        if not os.path.isfile(self.dc_log):
+            return []
+        with open(self.dc_log, encoding="utf-8") as handle:
+            blocks = handle.read().split("@@DC@@\n")
+        return [b.splitlines() for b in blocks if b.strip()]
 
     def _forbidden_calls(self):
         if not os.path.isfile(self.forbidden_log):
@@ -471,9 +466,10 @@ exit 0
             self.assertEqual(handle.read(), PNG_SAMPLE)
         self.assertEqual(os.listdir(self.outside_dir), ["shot.png"])
         self.assertEqual(self._forbidden_calls(), [])
-        execs = self._exec_calls()
-        self.assertEqual(len(execs), 1)
-        self.assertFalse({"-t", "-it", "-ti", "--tty"} & set(execs[0]), execs[0])
+        calls = self._ssh_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-T", calls[0])
+        self.assertNotIn("-t", calls[0])
 
     def test_thin_get_refused_path_leaves_no_partial_or_tmp_destination_file(self):
         acq = self.harness.run("acquire", "--for", "thin-get-fail", "--as", "Agent [tg2]")
@@ -487,7 +483,8 @@ exit 0
         res1 = self._run_thin("get", name, ".env", missing_dst)
         self.assertNotEqual(res1.returncode, 0)
         self.assertNotIn("Usage:", res1.stderr.decode())
-        self.assertEqual(self._exec_calls()[-1][-5:], ["dev-container", "get", name, "--stdout", ".env"])
+        self.assertTrue(self._dc_calls(), "expected get over ssh to invoke dev-container")
+        self.assertEqual(self._dc_calls()[-1], ["get", name, "--stdout", ".env"])
         self.assertFalse(os.path.exists(missing_dst))
         self.assertEqual(os.listdir(self.outside_dir), [])
 
@@ -497,37 +494,38 @@ exit 0
         res2 = self._run_thin("get", name, "../escape.txt", existing_dst)
         self.assertNotEqual(res2.returncode, 0)
         self.assertNotIn("Usage:", res2.stderr.decode())
-        self.assertEqual(self._exec_calls()[-1][-5:], ["dev-container", "get", name, "--stdout", "../escape.txt"])
+        self.assertTrue(self._dc_calls(), "expected get over ssh to invoke dev-container")
+        self.assertEqual(self._dc_calls()[-1], ["get", name, "--stdout", "../escape.txt"])
         with open(existing_dst, "rb") as handle:
             self.assertEqual(handle.read(), b"keep-me")
         self.assertEqual(os.listdir(self.outside_dir), ["existing.txt"])
 
-    def test_global_cli_get_requires_project_and_allows_help_outside(self):
+    def test_global_cli_get_forwards_over_ssh_and_works_on_client_mirror_without_local_project_env(self):
         refused = self._run_thin("get", "slot-1", "a.png", os.path.join(self.outside_dir, "a.png"), cwd=self.elsewhere, script=GLOBAL)
         self.assertNotEqual(refused.returncode, 0)
-        err = refused.stderr.decode()
-        self.assertIn("project.env", err)
-        self.assertIn("dev-container adopt", err)
-        self.assertEqual(self._exec_calls(), [])
+        self.assertEqual(len(self._ssh_calls()), 1)
 
-        if os.path.exists(self.docker_log):
-            os.remove(self.docker_log)
+        for log_path in (self.ssh_log, self.dc_log):
+            if os.path.exists(log_path):
+                os.remove(log_path)
         help_res = self._run_thin("get", "--help", cwd=self.elsewhere, script=GLOBAL)
-        self.assertEqual(len(self._exec_calls()), 1)
-        self.assertEqual(self._exec_calls()[0][-2:], ["get", "--help"])
+        self.assertEqual(len(self._dc_calls()), 1)
+        self.assertEqual(self._dc_calls()[0], ["get", "--help"])
         self.assertEqual(help_res.returncode, 0, help_res.stderr.decode())
 
-        if os.path.exists(self.docker_log):
-            os.remove(self.docker_log)
+        for log_path in (self.ssh_log, self.dc_log):
+            if os.path.exists(log_path):
+                os.remove(log_path)
         acq = self.harness.run("acquire", "--for", "glob-get", "--as", "Agent [gg1]")
         self.assertEqual(acq.returncode, 0, acq.stderr.decode())
         name = self.harness.acquired_slot_name(acq)
         with open(os.path.join(self.harness.slot_dir(name), "ok.png"), "wb") as handle:
             handle.write(PNG_SAMPLE)
-        nested = os.path.join(self.harness.fixture_repo, "sub")
-        os.makedirs(nested, exist_ok=True)
+
+        mirror_dir = os.path.join(self.harness.tmp, "client-mirrors", os.path.basename(self.harness.fixture_repo), "sub")
+        os.makedirs(mirror_dir, exist_ok=True)
         out_png = os.path.join(self.outside_dir, "global.png")
-        ok = self._run_thin("get", name, "ok.png", out_png, cwd=nested, script=GLOBAL)
+        ok = self._run_thin("get", name, "ok.png", out_png, cwd=mirror_dir, script=GLOBAL)
         self.assertEqual(ok.returncode, 0, ok.stderr.decode())
         with open(out_png, "rb") as handle:
             self.assertEqual(handle.read(), PNG_SAMPLE)

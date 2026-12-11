@@ -1,72 +1,34 @@
 <#
 .SYNOPSIS
-  Installs the `dev-container` command on Windows.
+  Installs the `dev-container` command on Windows without WSL.
 
 .DESCRIPTION
-  The engine and every project live in WSL; a Windows checkout is a read-only mirror.
-  So the command on Windows is a small dev-container.cmd that runs the Linux command
-  (scripts/dev-container-global) inside WSL and hands over the Windows directory it was
-  run from, which the Linux command maps with wslpath when it is inside a project.
+  Writes a dev-container.cmd shim into -Dir that runs scripts/dev-container-global
+  via Git-for-Windows sh.exe, targeting the engine over unified SSH
+  (DEV_CONTAINER_SSH_TARGET, default dev-engine) for all verbs including
+  client-local sync-project, put, get, and expose.
 
-  This script
-    1. installs the Linux command inside WSL (scripts/install-cli.sh: a link in ~/.local/bin),
-    2. writes dev-container.cmd into -Dir.
   It is safe to run again, needs no administrator rights, and does not change PATH or any
   profile: when -Dir is not on PATH it prints the line that adds it.
-
-.PARAMETER Clone
-  The engine clone inside WSL, as a Linux path (for example ~/Projects/dev-container-engine).
-  Default: the clone this script is in, when that is inside WSL.
 
 .PARAMETER Dir
   Where dev-container.cmd goes. Default: $env:USERPROFILE\bin.
 
-.PARAMETER Distro
-  The WSL distribution to use. Default: the default one.
+.PARAMETER SshTarget
+  Optional SSH target host alias for DEV_CONTAINER_SSH_TARGET (default: dev-engine).
 
 .PARAMETER Uninstall
-  Remove dev-container.cmd (only if this script wrote it) and the Linux link.
+  Remove dev-container.cmd (only if this script wrote it).
 #>
 [CmdletBinding()]
 param(
-    [string]$Clone = '',
     [string]$Dir = (Join-Path $env:USERPROFILE 'bin'),
-    [string]$Distro = '',
+    [string]$SshTarget = '',
     [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
 $marker = 'rem written by scripts/install-cli.ps1'
-
-if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-    throw 'wsl.exe was not found. Install WSL first (wsl --install); the engine and the projects live there.'
-}
-
-$wsl = @()
-if ($Distro) { $wsl = @('-d', $Distro) }
-
-function Invoke-Wsl {
-    param([string[]]$Arguments)
-    $out = & wsl.exe @wsl -e @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "wsl.exe $($Arguments -join ' ') failed (exit $LASTEXITCODE)" }
-    return $out
-}
-
-if ($Clone) {
-    if ($Clone -eq '~' -or $Clone.StartsWith('~/')) {
-        $homeDir = (Invoke-Wsl @('sh', '-c', 'echo $HOME') | Select-Object -First 1)
-        $Clone = $homeDir + $Clone.Substring(1)
-    }
-    $linuxClone = (Invoke-Wsl @('sh', '-c', 'cd $1 && pwd -P', 'sh', $Clone) | Select-Object -First 1)
-} else {
-    $linuxScripts = (Invoke-Wsl @('wslpath', '-u', $PSScriptRoot) | Select-Object -First 1)
-    if ($linuxScripts -like '/mnt/*') {
-        throw "This script is on a Windows drive ($PSScriptRoot): that is a read-only mirror. Run the copy in the WSL clone, or pass -Clone <the clone, as a Linux path>."
-    }
-    $linuxClone = $linuxScripts -replace '/scripts/?$', ''
-}
-$linuxInstaller = "$linuxClone/scripts/install-cli.sh"
-$linuxCommand = "$linuxClone/scripts/dev-container-global"
 $shim = Join-Path $Dir 'dev-container.cmd'
 
 if ($Uninstall) {
@@ -77,21 +39,44 @@ if ($Uninstall) {
         Remove-Item -LiteralPath $shim
         Write-Output "removed $shim"
     }
-    Invoke-Wsl @('sh', $linuxInstaller, '--uninstall') | Write-Output
     return
 }
 
-Invoke-Wsl @('test', '-x', $linuxCommand) | Out-Null
-Invoke-Wsl @('sh', $linuxInstaller) | Write-Output
+function Find-ShExe {
+    $cmd = Get-Command sh.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'Git\bin\sh.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Git\bin\sh.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Git\bin\sh.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    throw 'Git-for-Windows sh.exe was not found. Install Git for Windows and ensure sh.exe is available.'
+}
 
-$distroArgs = ''
-if ($Distro) { $distroArgs = " -d $Distro" }
+$shExe = Find-ShExe
+$repoClone = Split-Path -Parent $PSScriptRoot
+$globalScript = Join-Path $repoClone 'scripts\dev-container-global'
+if (-not (Test-Path -LiteralPath $globalScript)) {
+    throw "Cannot find $globalScript. Run this script from an agent-dev-slots checkout."
+}
+$posixScript = $globalScript -replace '\\', '/'
+$targetLine = if ($SshTarget) {
+    "set `"DEV_CONTAINER_SSH_TARGET=$SshTarget`""
+} else {
+    'if not defined DEV_CONTAINER_SSH_TARGET set "DEV_CONTAINER_SSH_TARGET=dev-engine"'
+}
+
 $lines = @(
     '@echo off',
     $marker,
     'set "DEV_CONTAINER_WINDOWS_CWD=%CD%"',
-    'if defined WSLENV (set "WSLENV=DEV_CONTAINER_WINDOWS_CWD:%WSLENV%") else (set "WSLENV=DEV_CONTAINER_WINDOWS_CWD")',
-    "wsl.exe$distroArgs -e `"$linuxCommand`" %*",
+    $targetLine,
+    "`"$shExe`" `"$posixScript`" %*",
     'exit /b %ERRORLEVEL%'
 )
 $text = ($lines -join "`r`n") + "`r`n"

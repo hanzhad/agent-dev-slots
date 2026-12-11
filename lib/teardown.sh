@@ -76,6 +76,7 @@ teardown_dir() {
     echo "▸ tearing down compose project '$proj'"
     slot_compose "$proj" --profile "*" down -v --rmi local || true
   fi
+  expose_cleanup_slot_helpers "$proj"
   remove_slot_images "$proj" || true
 
   local spec; spec=$(spec_of "$proj")

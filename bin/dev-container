@@ -148,7 +148,7 @@ for arg in "$@"; do
   fi
 done
 
-[[ "$verb" == adopt || "$verb" == doctor || "$verb" == unlock || "$verb" == auth-unlock || "$verb" == lease-check || "$verb" == status || "$verb" == migrate-names || ( "$verb" == fs && ( "${2:-}" == --main || "${2:-}" == @main ) ) ]] || boot_check
+[[ "$verb" == adopt || "$verb" == sync-project || "$verb" == doctor || "$verb" == unlock || "$verb" == auth-unlock || "$verb" == lease-check || "$verb" == status || "$verb" == migrate-names || ( "$verb" == fs && ( "${2:-}" == --main || "${2:-}" == @main ) ) ]] || boot_check
 
 projects_root=${DEV_CONTAINER_PROJECTS_ROOT:-}
 outside_root() {
@@ -188,6 +188,8 @@ elif [[ "$verb" == reap && "${1:-}" == --all ]]; then
   cmd_reap_all "$@"
 elif [[ "$verb" == adopt ]]; then
   cmd_adopt "$@"
+elif [[ "$verb" == sync-project ]]; then
+  cmd_sync_project "$@"
 elif [[ "$verb" == migrate-names ]]; then
   cmd_migrate_names "$@"
 fi
@@ -204,7 +206,11 @@ caller_pwd=$(engine_caller_pwd)
 [[ -n "$caller_pwd" ]] || die "dev-container was not told which directory it was run from, and it never guesses one — run it through dev-container-thin, which passes it."
 # Before any git call: a directory the engine cannot see would only read as "not a checkout".
 outside_root "$caller_pwd"
-common_dir=$(git -C "$caller_pwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "$caller_pwd is not inside a git checkout — run 'git init' or create the repository first, then run $CALLER from a project checkout."
+git_probe="$caller_pwd"
+while [[ ! -d "$git_probe" && "$git_probe" != "${projects_root%/}" && "$git_probe" != "/" ]]; do
+  git_probe=$(dirname "$git_probe")
+done
+common_dir=$(git -C "$git_probe" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "$caller_pwd is not inside a git checkout — run 'git init' or create the repository first, then run $CALLER from a project checkout."
 repo_root=$(dirname "$common_dir")
 outside_root "$repo_root" strict
 DOCS_PIN_FILE=${DOCS_PIN_FILE:-.github/docs-pin}
@@ -365,6 +371,7 @@ case "$verb" in
   put) cmd_put "$@" ;;
   get) cmd_get "$@" ;;
   expose-plan) cmd_expose_plan "$@" ;;
+  expose-hold) cmd_expose_hold "$@" ;;
   expose) die "expose runs on the host via $CALLER expose <slot> <[svc:]port>" ;;
   fs) cmd_fs "$@" ;;
   db-target) cmd_db_target "$@" ;;
@@ -373,6 +380,7 @@ case "$verb" in
   clean) cmd_clean "$@" ;;
   verdict) cmd_verdict "$@" ;;
   resume) cmd_resume "$@" ;;
+  set-remote) cmd_set_remote "$@" ;;
   migrate-identity) cmd_migrate_identity "$@" ;;
   *) usage ;;
 esac

@@ -86,7 +86,13 @@ doctor_credential() {
   app_repos_problems "$repo_root" "$FORGE_AUTH" "$FORGE_AUTH_FILE" "${origin_url:-}"
   (( ! live )) || credential_live_problems "$repo_root" "$FORGE_AUTH" "$FORGE_AUTH_FILE"
   if (( ${#PF_WHAT[@]} == 0 )); then
-    doctor_ok "credential file $FORGE_AUTH_FILE: present, private, holds what FORGE_AUTH=$FORGE_AUTH needs"
+    if [[ -n "$FORGE_AUTH_FILE" ]]; then
+      doctor_ok "credential file $FORGE_AUTH_FILE: present, private, holds what FORGE_AUTH=$FORGE_AUTH needs"
+    else
+      local ram_file
+      ram_file=$(ram_forge_token_path "${SLOT_PROJECT_PREFIX:-}") || true
+      doctor_ok "RAM token $ram_file: present, private, holds what FORGE_AUTH=$FORGE_AUTH needs"
+    fi
     [[ -z "$CRED_LIVE_NOTE" ]] || doctor_ok "$CRED_LIVE_NOTE"
     return 0
   fi

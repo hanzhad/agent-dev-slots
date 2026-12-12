@@ -56,9 +56,22 @@ forge_host_credential_load() {
   case "${FORGE_AUTH:-}" in
     "") FORGE_HOST_STATE=none; return 1 ;;
     token)
-      FORGE_HOST_SECRET=$(auth_value GH_TOKEN) || FORGE_HOST_SECRET=""
-      if [[ -z "$FORGE_HOST_SECRET" ]]; then
-        echo "FORGE_AUTH=token: $(agent_auth_file) is missing: GH_TOKEN — host-side git and gh need it; add it there." >&2
+      if [[ -n "${FORGE_AUTH_FILE:-}" ]] || ! declare -F ram_forge_token_read >/dev/null 2>&1; then
+        FORGE_HOST_SECRET=$(auth_value GH_TOKEN) || FORGE_HOST_SECRET=""
+        if [[ -z "$FORGE_HOST_SECRET" ]]; then
+          echo "FORGE_AUTH=token: $(agent_auth_file) is missing: GH_TOKEN — host-side git and gh need it; add it there." >&2
+        fi
+      else
+        local rc=0
+        ram_forge_token_read "${SLOT_PROJECT_PREFIX:-}" || rc=$?
+        if (( rc == 0 )); then
+          FORGE_HOST_SECRET="$RAM_FORGE_TOKEN"
+          RAM_FORGE_TOKEN=""
+        elif (( rc == 2 )); then
+          echo "FORGE_AUTH=token: RAM token $RAM_FORGE_TOKEN_FILE has unsafe mode (must be 0600) — run: chmod 600 $RAM_FORGE_TOKEN_FILE" >&2
+        else
+          echo "FORGE_AUTH=token: RAM token $RAM_FORGE_TOKEN_FILE is missing — run: ... | dev-container auth-unlock --project ${SLOT_PROJECT_PREFIX:-<PROJECT>}" >&2
+        fi
       fi ;;
     app)
       FORGE_HOST_SECRET=$(forge_host_app_token) || FORGE_HOST_SECRET="" ;;

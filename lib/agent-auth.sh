@@ -70,7 +70,11 @@ sync_agent_auth_env() {
   [[ -f "$env_file" ]] || return 0
   case "$FORGE_AUTH" in
     token)
-      upsert_env_var "$env_file" GH_TOKEN "$(auth_value GH_TOKEN)" ;;
+      if [[ -n "${FORGE_AUTH_FILE:-}" ]]; then
+        upsert_env_var "$env_file" GH_TOKEN "$(auth_value GH_TOKEN)"
+      else
+        drop_env_key "$env_file" GH_TOKEN
+      fi ;;
     app)
       drop_env_key "$env_file" GH_TOKEN
       slug=$(auth_value FORGE_APP_SLUG)

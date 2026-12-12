@@ -83,7 +83,9 @@ check_agent_auth_keys() {
       *" $PE_FORGE_AUTH "*) ;;
       *) die "$file: FORGE_AUTH $PE_FORGE_AUTH is not a mode — the modes are: ${FORGE_AUTH_MODES// /, }." ;;
     esac
-    [[ -n "${PE_FORGE_AUTH_FILE:-}" ]] || die "$file: FORGE_AUTH is set but FORGE_AUTH_FILE is not — it names the file, relative to the checkout, that holds the token or the App settings."
+    if [[ "$PE_FORGE_AUTH" != token ]]; then
+      [[ -n "${PE_FORGE_AUTH_FILE:-}" ]] || die "$file: FORGE_AUTH=$PE_FORGE_AUTH requires FORGE_AUTH_FILE — it names the file, relative to the checkout, that holds the App settings."
+    fi
   fi
   check_relative_paths "$file" FORGE_AUTH_FILE "${PE_FORGE_AUTH_FILE:-}"
   check_relative_paths "$file" LIVE_ENV_FILE "${PE_LIVE_ENV_FILE:-}"

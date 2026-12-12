@@ -242,9 +242,53 @@ cmd_reap_all() {
   exit 0
 }
 
-run_dir_of() { echo "${DEV_CONTAINER_RUN_DIR:-/run/dev-container}"; }
+run_dir_of() { echo "${DEV_CONTAINER_RAM_DIR:-${DEV_CONTAINER_RUN_DIR:-/run/dev-container}}"; }
 
 forge_token_file() { echo "$(run_dir_of)/token"; }
+
+# Resolve the RAM-backed FORGE_AUTH=token file for a project:
+# $(run_dir_of)/project-<project> first, then $(run_dir_of)/token.
+# Prints the selected path; returns 1 when neither file exists.
+ram_forge_token_path() {
+  local project="${1:-${SLOT_PROJECT_PREFIX:-}}" dir proj_file shared_file
+  dir=$(run_dir_of)
+  shared_file="$dir/token"
+  if [[ -n "$project" ]]; then
+    proj_file="$dir/project-${project}"
+    if [[ -f "$proj_file" ]]; then
+      printf '%s\n' "$proj_file"
+      return 0
+    fi
+  else
+    proj_file="$shared_file"
+  fi
+  if [[ -f "$shared_file" ]]; then
+    printf '%s\n' "$shared_file"
+    return 0
+  fi
+  printf '%s\n' "$proj_file"
+  return 1
+}
+
+# Read RAM-backed FORGE_AUTH=token into RAM_FORGE_TOKEN and RAM_FORGE_TOKEN_FILE.
+# Returns 0 on success, 1 if missing/empty, 2 if file permissions are not 0600.
+RAM_FORGE_TOKEN=""
+RAM_FORGE_TOKEN_FILE=""
+ram_forge_token_read() {
+  local project="${1:-${SLOT_PROJECT_PREFIX:-}}" file perm tok=""
+  RAM_FORGE_TOKEN=""
+  RAM_FORGE_TOKEN_FILE=""
+  file=$(ram_forge_token_path "$project") || { RAM_FORGE_TOKEN_FILE="$file"; return 1; }
+  RAM_FORGE_TOKEN_FILE="$file"
+  perm=$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file" 2>/dev/null || true)
+  if [[ "$perm" =~ ^[0-7]+$ ]] && (( (8#$perm & 8#077) != 0 )); then
+    return 2
+  fi
+  IFS= read -r tok <"$file" 2>/dev/null || true
+  tok=${tok%$'\r'}
+  [[ -n "${tok//[[:space:]]/}" ]] || return 1
+  RAM_FORGE_TOKEN="$tok"
+}
 
 forge_token_read() {
   local file tok=""

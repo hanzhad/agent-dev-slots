@@ -110,8 +110,13 @@ base="$(dirname "$0")/docker-base"
 if [[ "${1:-}" == "compose" ]]; then
   for a in "$@"; do
     if [[ "$a" == "exec" ]]; then
-      printf '%s\n' "$*" >> "$cap/exec_argv.log"
-      printf '%s\n' "${GH_TOKEN-UNSET}" >> "$cap/exec_token.log"
+      case "$*" in
+        *"pgrep sshd"*|*"authorized_keys.d"*|*"dev-container-provision"*|*"command -v gh"*) ;;
+        *)
+          printf '%s\n' "$*" >> "$cap/exec_argv.log"
+          printf '%s\n' "${GH_TOKEN-UNSET}" >> "$cap/exec_token.log"
+          ;;
+      esac
       break
     fi
   done

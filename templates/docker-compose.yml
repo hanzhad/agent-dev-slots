@@ -23,3 +23,6 @@ services:
 
 volumes:
   ssh-host-keys:
+  slot-workspace:
+    external: true
+    name: ${SLOT_WORKSPACE_VOLUME:-slot-workspace}

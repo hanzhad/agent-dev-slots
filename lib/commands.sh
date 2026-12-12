@@ -1099,7 +1099,18 @@ cmd_run() {
       activity_stamp "$sid" run
       GH_TOKEN="$AGENT_TOKEN" slot_compose "$dir" "$sid" exec -e GH_TOKEN "${exec_flags[@]}" "$svc" "$@" || rc=$?
       AGENT_TOKEN="" ;;
-    token|"")
+    token)
+      if [[ -n "${FORGE_AUTH_FILE:-}" ]]; then
+        activity_stamp "$sid" run
+        slot_compose "$dir" "$sid" exec "${exec_flags[@]}" "$svc" "$@" || rc=$?
+      else
+        require_agent_auth
+        ram_forge_token_read "$SLOT_PROJECT_PREFIX" || die "FORGE_AUTH=token: RAM token $RAM_FORGE_TOKEN_FILE is missing — run: ... | dev-container auth-unlock --project $SLOT_PROJECT_PREFIX"
+        activity_stamp "$sid" run
+        GH_TOKEN="$RAM_FORGE_TOKEN" slot_compose "$dir" "$sid" exec -e GH_TOKEN "${exec_flags[@]}" "$svc" "$@" || rc=$?
+        RAM_FORGE_TOKEN=""
+      fi ;;
+    "")
       activity_stamp "$sid" run
       slot_compose "$dir" "$sid" exec "${exec_flags[@]}" "$svc" "$@" || rc=$? ;;
     *) die "internal: FORGE_AUTH $FORGE_AUTH has no rule for run" ;;

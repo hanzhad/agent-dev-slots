@@ -204,9 +204,9 @@ class VolumeSlotComposeTestCase(DevContainerTestCase):
             compose_text,
             "starter compose file must define service 'app:' for container_service_of compatibility",
         )
-        self.assertNotIn(
-            "workspace:",
+        self.assertNotRegex(
             compose_text,
+            r"(?m)^  workspace:\s*$",
             "starter compose service should be named 'app:', not 'workspace:'",
         )
         with open(os.path.join(checkout, ".devcontainer", "engine.Dockerfile"), encoding="utf-8") as f:

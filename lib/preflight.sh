@@ -52,6 +52,20 @@ cred_names_for() {
 credential_problems() {
   local root="$1" mode="$2" rel="$3" file key missing="" name stub="" perm keyval path base
   [[ -n "$mode" ]] || return 0
+  if [[ "$mode" == token && -z "$rel" ]]; then
+    local project="${SLOT_PROJECT_PREFIX:-${PE_PROJECT:-}}" rc=0
+    ram_forge_token_read "$project" || rc=$?
+    RAM_FORGE_TOKEN=""
+    if (( rc == 2 )); then
+      perm=$(cred_mode_of "$RAM_FORGE_TOKEN_FILE")
+      preflight_problem "FORGE_AUTH=token: RAM token $RAM_FORGE_TOKEN_FILE has mode $perm (must be 0600), so other accounts on this machine can read it" \
+        "chmod 600 $RAM_FORGE_TOKEN_FILE"
+    elif (( rc != 0 )); then
+      preflight_problem "FORGE_AUTH=token: RAM token $RAM_FORGE_TOKEN_FILE is missing or empty" \
+        "... | dev-container auth-unlock --project ${project:-<PROJECT>}"
+    fi
+    return 0
+  fi
   file="$root/$rel"
   if [[ ! -f "$file" ]]; then
     for name in $(cred_names_for "$mode"); do stub+="${stub:+ }$name"; done
@@ -180,22 +194,32 @@ preflight_report() {
 # Appends nothing when gh is missing or the token is fine; sets CRED_LIVE_NOTE.
 CRED_LIVE_NOTE=""
 credential_live_problems() {
-  local root="$1" mode="$2" rel="$3" file token out login
+  local root="$1" mode="$2" rel="$3" file token out login label
   CRED_LIVE_NOTE=""
   [[ "$mode" == token ]] || return 0
-  file="$root/$rel"
-  token=$(cred_value "$file" GH_TOKEN)
+  if [[ -z "$rel" ]]; then
+    local project="${SLOT_PROJECT_PREFIX:-${PE_PROJECT:-}}" rc=0
+    ram_forge_token_read "$project" || rc=$?
+    token="$RAM_FORGE_TOKEN"
+    RAM_FORGE_TOKEN=""
+    (( rc == 0 )) || return 0
+    label="$RAM_FORGE_TOKEN_FILE"
+  else
+    file="$root/$rel"
+    token=$(cred_value "$file" GH_TOKEN)
+    label="$rel"
+  fi
   [[ -n "$token" ]] || return 0
   if ! command -v gh >/dev/null 2>&1; then
-    CRED_LIVE_NOTE="gh is not on PATH, so the token in $rel was not tried against GitHub"
+    CRED_LIVE_NOTE="gh is not on PATH, so the token in $label was not tried against GitHub"
     return 0
   fi
   if out=$(GH_TOKEN="$token" gh api user --jq .login 2>&1); then
     login=$(printf '%s' "$out" | head -1)
-    CRED_LIVE_NOTE="token in $rel is live (GitHub answers as ${login:-an account})"
+    CRED_LIVE_NOTE="token in $label is live (GitHub answers as ${login:-an account})"
     return 0
   fi
   out=${out//"$token"/***}
-  preflight_problem "the token in $rel was rejected by GitHub: $(printf '%s' "$out" | head -1)" \
-    "replace GH_TOKEN in $rel with a token that is valid and has the access the slots need."
+  preflight_problem "the token in $label was rejected by GitHub: $(printf '%s' "$out" | head -1)" \
+    "replace GH_TOKEN in $label with a token that is valid and has the access the slots need."
 }

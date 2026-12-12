@@ -383,30 +383,14 @@ cmd_adopt() {
 }
 
 adopt_wire_forge_auth() {
-  local root="$1" compose_dir="${2:-$DEFAULT_COMPOSE_DIR}"
-  local origin_url ram_dir token_file token auth_rel auth_path
+  local root="$1" compose_dir="${2:-$DEFAULT_COMPOSE_DIR}" project="${3:-}"
+  local origin_url token_file
   origin_url=$(git -C "$root" remote get-url origin 2>/dev/null || true)
   [[ "$origin_url" == *github.com* ]] || return 0
-  ram_dir=${DEV_CONTAINER_RAM_DIR:-${DEV_CONTAINER_RUN_DIR:-/run/dev-container}}
-  token_file="$ram_dir/token"
+  [[ -n "$project" ]] || project=$(adopt_env_setting "$root/project.env" PROJECT)
+  token_file=$(ram_forge_token_path "$project") || return 0
   [[ -s "$token_file" ]] || return 0
-  token=$(tr -d '\r\n' <"$token_file")
-  [[ -n "$token" ]] || return 0
-  if [[ "$compose_dir" == "." || -z "$compose_dir" ]]; then
-    auth_rel="agent.env"
-  else
-    auth_rel="${compose_dir}/agent.env"
-  fi
-  auth_path="$root/$auth_rel"
-  mkdir -p "$(dirname "$auth_path")"
-  if [[ ! -f "$auth_path" ]] || ! grep -q '^GH_TOKEN=' "$auth_path" 2>/dev/null; then
-    printf 'GH_TOKEN=%s\n' "$token" >>"$auth_path"
-  fi
-  chmod 600 "$auth_path"
-  {
-    printf "FORGE_AUTH=token\n"
-    printf "FORGE_AUTH_FILE=%s\n" "$auth_rel"
-  } >>"$root/project.env"
+  printf 'FORGE_AUTH=token\n' >>"$root/project.env"
 }
 
 normalize_git_remote_url() {

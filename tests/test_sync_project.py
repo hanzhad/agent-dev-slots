@@ -211,6 +211,7 @@ class TestSyncProjectEngine(DevContainerTestCase):
         ram_dir = os.path.join(self.harness.tmp, "ram-auth")
         os.makedirs(ram_dir, mode=0o700, exist_ok=True)
         _write_file(os.path.join(ram_dir, "token"), "test-ram-forge-token\n")
+        os.chmod(os.path.join(ram_dir, "token"), 0o600)
         os.remove(os.path.join(proto, "project.env"))
 
         env_gh = self.harness._env(None)
